@@ -72,9 +72,9 @@ defmodule Authzura.Sources.Hasura.Metadata do
   ]
   @fields %{
     select: [:filter, :columns, :limit, :allow_aggregations, :root_fields, :computed_fields],
-    insert: [:check, :presets, :write_columns, :backend_only],
-    update: [:filter, :optional_check, :presets, :write_columns, :backend_only],
-    delete: [:filter, :backend_only]
+    insert: [:check, :presets, :write_columns, :backend_only, :validate_input],
+    update: [:filter, :optional_check, :presets, :write_columns, :backend_only, :validate_input],
+    delete: [:filter, :backend_only, :validate_input]
   }
   @root_fields %{
     "select" => :select,
@@ -670,6 +670,12 @@ defmodule Authzura.Sources.Hasura.Metadata do
 
   defp field(:allow_aggregations, spec, _table, _ctx),
     do: boolean(spec, "allow_aggregations", :allow_aggregations, :invalid_allow_aggregations)
+
+  defp field(:validate_input, %{"validate_input" => validator}, _table, _ctx)
+       when not is_nil(validator),
+       do: {:error, [{["validate_input"], {:unsupported, :validate_input}}]}
+
+  defp field(:validate_input, _spec, _table, _ctx), do: {:ok, []}
 
   defp field(:backend_only, spec, _table, _ctx),
     do: boolean(spec, "backend_only", :backend_only, :invalid_backend_only)

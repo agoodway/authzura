@@ -11,8 +11,8 @@ defmodule Authzura.Parity.Fixture do
     * `metadata/0` is the fixture's relationships
       (`Authzura.FilterFixture.relationship_tables/0` plus a reverse object
       relationship and an organization's users) with one select permission
-      per parity role. Each role isolates one rule, so a test names the rule
-      it checks by its role.
+      per parity role and scoped comment write grants. Each role isolates a
+      rule, so a test names the rule it checks by its role.
   """
 
   alias Authzura.{FilterFixture, FixtureSchema, HasuraFixture}
@@ -161,6 +161,7 @@ defmodule Authzura.Parity.Fixture do
       |> Map.get(ref, %{table: ref})
       |> add_relationships(ref)
       |> Map.put(:select_permissions, Map.get(permissions, ref, []))
+      |> Map.merge(write_permissions(ref))
       |> configure(ref)
     end)
     |> HasuraFixture.metadata()
@@ -228,8 +229,40 @@ defmodule Authzura.Parity.Fixture do
       relationships() ++
       exists() ++
       operators() ++
-      session_variables() ++ columns_and_limits() ++ root_fields()
+      session_variables() ++
+      columns_and_limits() ++
+      root_fields() ++
+      [perm(@comments, "comment_writer", ["id", "article_id", "author_id", "body"], %{})]
   end
+
+  defp write_permissions(@comments) do
+    owned = %{"author_id" => %{"_eq" => @user_id}}
+
+    %{
+      insert_permissions: [
+        %{
+          role: "comment_writer",
+          permission: %{
+            columns: ["id", "article_id", "author_id", "body"],
+            check: owned,
+            set: %{author_id: @user_id}
+          }
+        }
+      ],
+      update_permissions: [
+        %{
+          role: "comment_writer",
+          permission: %{
+            columns: ["body"],
+            filter: owned,
+            check: %{"body" => %{"_neq" => "blocked"}}
+          }
+        }
+      ]
+    }
+  end
+
+  defp write_permissions(_ref), do: %{}
 
   defp perm(table, role, columns, filter, extra \\ %{}),
     do: {table, %{role: role, permission: Map.merge(%{columns: columns, filter: filter}, extra)}}

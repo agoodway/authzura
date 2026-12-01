@@ -227,6 +227,28 @@ prefer `:error`: with `:root`, a name that matches nothing selects the
 queryable's own permission. A role with no permission on the target is
 `:forbidden` even if the queryable's own table grants it.
 
+## Compiling a write permission
+
+`Authzura.write_scope/4` compiles an explicit insert, update, or delete grant
+for one Ecto schema from one policy generation. It returns the query for
+targeting existing rows, the separate query for checking persisted rows,
+the allowed physical input columns, and the resolved server presets. An
+absent or backend-only grant is denied. A grant that requires a Hasura
+input-validation webhook (`validate_input`) is also denied.
+
+The host must execute the mutation in a transaction. Use the target query
+for updates and deletes, reject payload columns outside the returned list,
+and apply the server presets. If a check query is present, scope it to the
+actual affected identities after the write and roll back unless every row
+passes. Authorize any returned representation using its read permission.
+Authorize client-supplied filter fields through the read policy. Presets use
+physical column names and database types. Hosts using Ecto schemas must map
+those names to fields and cast values to their Ecto field types.
+
+A scope covers one operation on one table. Upserts require separate insert
+and update authorization, and nested writes require authorization for each
+table within the same transaction.
+
 ## Asking what a role may do
 
 You can ask what a role may do without reading rows:

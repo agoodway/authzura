@@ -86,7 +86,20 @@ defmodule Authzura do
   for the full picture.
   """
 
-  alias Authzura.{Error, Executor, Get, Input, Options, Plan, Scope, Session, Store, Telemetry}
+  alias Authzura.{
+    Error,
+    Executor,
+    Get,
+    Input,
+    Options,
+    Plan,
+    Scope,
+    Session,
+    Store,
+    Telemetry,
+    WriteScope
+  }
+
   alias Authzura.Model.{Diagnostic, Permission, Snapshot}
   alias Authzura.Store.Generation
   alias Ecto.{Query, Queryable}
@@ -203,6 +216,32 @@ defmodule Authzura do
            {:ok, %Plan{query: query}} <- Scope.build(queryable, session, generation, opts),
            do: {:ok, query}
     end)
+  end
+
+  @doc """
+  Builds the target and post-write queries for the session's explicit table-write grant.
+
+  Accepts an Ecto schema module and `:insert`, `:update` or `:delete`. The only option is
+  `:instance`. A missing, denied or backend-only permission returns `{:error, :forbidden}`.
+  This API requires an explicit grant, including for a role configured to bypass read scopes.
+
+  The result's `target` filters existing rows for an update or delete. The independent `check`
+  filters persisted rows after insert or update. A `nil` query means that phase does not apply.
+  `columns` contains the physical column names the client may write, excluding server presets.
+  `presets` contains cast server-controlled values keyed by physical column name.
+
+  The caller executes the change in a transaction and verifies the check for every affected
+  identity before commit. It must enforce `columns`, apply `presets`, and authorize any returned
+  representation separately. Apply the check using the affected identities, which may differ from
+  the original filter. This function reads policy metadata and builds queries without executing SQL.
+  """
+  @spec write_scope(module(), Session.t(), :insert | :update | :delete, keyword()) ::
+          {:ok, WriteScope.t()} | {:error, reason()}
+  def write_scope(schema, %Session{} = session, operation, opts \\ []) when is_atom(schema) do
+    opts = Options.write!(opts)
+
+    with {:ok, generation} <- current(opts),
+         do: WriteScope.build(schema, session, operation, generation)
   end
 
   @doc """

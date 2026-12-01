@@ -157,6 +157,7 @@ defmodule Authzura.Options do
   @call_schema if @test_hooks, do: @call_schema ++ @hook_schema, else: @call_schema
 
   @call NimbleOptions.new!(@call_schema)
+  @write NimbleOptions.new!(Keyword.take(@call_schema, [:instance]))
 
   @filter_rows_root_field [
     type: {:in, [:select, :select_by_pk, false]},
@@ -284,6 +285,10 @@ defmodule Authzura.Options do
     do: Keyword.put(@call_defaults, :instance, instance)
 
   def call!(opts), do: NimbleOptions.validate!(opts, schema(opts))
+
+  @doc false
+  @spec write!(keyword()) :: keyword()
+  def write!(opts), do: NimbleOptions.validate!(opts, @write)
 
   @doc """
   Validates the options of `Authzura.filter_rows/3`, raising

@@ -511,6 +511,15 @@ defmodule Authzura.Compiler do
     with :ok <- adapter.bindable(rhs, column), do: bind_operand(operand, rhs, column, ctx)
   end
 
+  @doc false
+  @spec bind_preset(AST.value(), Column.t(), ctx()) :: {:ok, term()} | {:error, public_reason()}
+  def bind_preset(operand, %Column{} = column, %{session: %Session{}} = ctx) do
+    case bind(operand, :column, column, ctx) do
+      {:ok, {tag, value}} when tag in [:value, :session_value] -> {:ok, value}
+      {:error, reason} -> {:error, public_reason(reason)}
+    end
+  end
+
   # Literals were cast at parse time; only their shape is checked here, so a
   # malformed AST is refused instead of reaching `compile_operator/5`.
   defp bind_operand({:literal, value}, rhs, _column, _ctx),
