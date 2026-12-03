@@ -37,6 +37,7 @@ defmodule Authzura.Sources.Hasura do
   alias Authzura.AST
   alias Authzura.Model.{Diagnostic, Snapshot}
   alias Authzura.Sources.Hasura.{BoolExp, Metadata}
+  alias Authzura.Validator
 
   @metadata_sql "SELECT metadata::jsonb, resource_version, md5(metadata::text) FROM hdb_catalog.hdb_metadata ORDER BY resource_version DESC LIMIT 1"
 
@@ -108,6 +109,41 @@ defmodule Authzura.Sources.Hasura do
   @impl true
   @spec load(keyword()) :: {:ok, Snapshot.t()} | {:error, term()}
   def load(opts), do: opts |> config() |> attempt(0)
+
+  @doc """
+  Builds the validated snapshot a candidate metadata document `json` would
+  give, without reading or writing `hdb_catalog`.
+
+  The data tables are introspected from `:data_repo` in one read-only
+  transaction, then translated and validated exactly as `load/1` does. The
+  version is `{:candidate, md5}`, the lowercase hex `md5` of
+  `Jason.encode!(json)`. Options: `:data_repo` (required), `:source_name`
+  (default `"default"`) and `:adapter` (default `Authzura.Adapters.Postgres`).
+
+  It returns `{:ok, snapshot}` even when `snapshot.diagnostics` holds `deny`
+  diagnostics; the caller decides whether a deny refuses the document.
+  `{:error, reason}` means the document could not be checked at all.
+  """
+  @spec check_document(map(), keyword()) :: {:ok, Snapshot.t()} | {:error, term()}
+  def check_document(json, opts) when is_map(json) do
+    data_repo = Keyword.fetch!(opts, :data_repo)
+    name = Keyword.get(opts, :source_name, "default")
+    adapter = Keyword.get(opts, :adapter, Postgres)
+    cfg = %{data_repo: data_repo, source_name: name, adapter: adapter}
+
+    with {:ok, %{tables: tables, fks: fks}} <-
+           read_only(data_repo, fn -> introspect_document(cfg, json) end) do
+      version = {:candidate, md5_hex(json)}
+
+      {:ok,
+       json
+       |> build_snapshot(name, tables, fks, adapter, version)
+       |> Validator.validate(adapter)}
+    end
+  end
+
+  defp md5_hex(json),
+    do: :md5 |> :crypto.hash(Jason.encode!(json)) |> Base.encode16(case: :lower)
 
   @doc "Reads `{{resource_version, digest}, fingerprint}` outside any transaction, with no cache."
   @spec version(keyword()) :: {:ok, version()} | {:error, term()}
@@ -202,11 +238,16 @@ defmodule Authzura.Sources.Hasura do
   defp run_hook(nil, _retry), do: :ok
   defp run_hook(hook, retry), do: hook.(retry)
 
-  defp read_data(%{data_repo: data_repo, adapter: adapter, source_name: name}, {json, version}) do
+  defp read_data(cfg, {json, version}) do
+    with {:ok, data} <- introspect_document(cfg, json), do: {:ok, {{json, version}, data}}
+  end
+
+  # The tracked tables of `json`'s source, introspected, with their fingerprint.
+  defp introspect_document(%{data_repo: data_repo, adapter: adapter, source_name: name}, json) do
     with {:ok, refs} <- tracked_tables(json, name),
          {:ok, tables, fks} <- adapter.introspect(data_repo, refs),
          {:ok, fingerprint} <- adapter.fingerprint(data_repo, refs) do
-      {:ok, {{json, version}, %{tables: tables, fks: fks, fingerprint: fingerprint}}}
+      {:ok, %{tables: tables, fks: fks, fingerprint: fingerprint}}
     end
   end
 

@@ -9,6 +9,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `mix authzura.metadata.apply` writes a Hasura v2 metadata directory into
+  `hdb_catalog.hdb_metadata` without a Hasura server, and
+  `Authzura.Sources.Hasura.Apply.run/2` does the same from a release (see the
+  Applying metadata guide, `docs/guides/metadata-apply.md`). It reads the directory as the Hasura CLI
+  does (`!include` in both forms), normalizes it to the document the engine
+  stores, validates it against the data repo as `mix authzura.check` does,
+  and writes it with the engine's optimistic version check and schema
+  notification, creating the catalog on an empty database. Its options
+  match `Authzura.Sources.Hasura.load/1`: `:repo` holds `hdb_catalog` and
+  `:data_repo` the tables (`--metadata-repo` and `--repo` on the command
+  line). It refuses, writing nothing, on a denied permission (unless
+  `--allow-denied`), on a warning with `--strict`, on any section Authzura
+  does not write, and when sources other than `--source` hold tables or
+  functions (unless `--allow-unvalidated-sources`). Every run prints the
+  changed sections and tables, each widening (new grants, removed or
+  changed filters, added select columns, allowed aggregations, changed
+  inherited roles) and the removed grants, naming no metadata values;
+  `--dry-run` compares with the stored row without a lock or a write, and
+  `--skip-actions` keeps the stored actions. The write runs under a 5s
+  `lock_timeout` and refuses a catalog version that changed after it was
+  read. Needs the optional
+  `{:yaml_elixir, "~> 2.12"}` (Authzura pins `yaml_elixir` 2.12.x and
+  `yamerl` 0.10.x). Checked against the Hasura CLI's build-test
+  goldens and, in the opt-in parity suite, against Hasura v2.51.6, including
+  a fresh engine booting on a catalog the task created
+  (`docs/hasura-test-coverage.md`, "Metadata apply").
 - Function execute permissions. `Authzura.Sources.Hasura.Metadata.translate_functions/2`
   reads `sources[].functions[]` (a string name or `{schema, name}` object, schema
   `"public"` by default, `permissions: [{role: ...}]`) into the new

@@ -2,8 +2,9 @@
 
 Authzura is deny by default: metadata that is unknown, untranslatable or
 uncompilable denies that role, table or operation and records a diagnostic.
-Nothing degrades into allowing access. It is also read-only: the public API
-never writes, and write operations are refused, not half-enforced.
+Nothing degrades into allowing access. It is also read-only: reads never
+write, and write operations are refused, not half-enforced. The one writer is
+the opt-in metadata apply (see [Writing metadata](#writing-metadata)).
 
 Authzura trusts the session it is handed; see the trust model in
 [Sessions and JWT](querying.md#trust-model).
@@ -224,6 +225,38 @@ made writable is read as it allows until a check happens to sample it. The
 sticky fallback bounds the exposure to that window, and the mode is only as
 safe as the repo is dedicated.
 
+## Writing metadata
+
+At runtime Authzura only reads `hdb_catalog`. `mix authzura.metadata.apply`
+and `Authzura.Sources.Hasura.Apply.run/2` write it, so run them through a
+dedicated deploy role, never the role your application serves requests
+with:
+
+- the deploy role (the metadata repo's) needs `SELECT`, `INSERT` and
+  `UPDATE` on `hdb_catalog.hdb_metadata` and
+  `hdb_catalog.hdb_schema_notifications`, `SELECT` and `UPDATE` on
+  `hdb_catalog.hdb_version` (for the share lock the write takes), and
+  `CREATE` on the database only for the first run on a database without
+  `hdb_catalog`
+- the runtime role Authzura reads with needs `SELECT` on
+  `hdb_catalog.hdb_metadata` only
+
+The stored metadata holds each source's connection settings. Give
+`database_url` as `from_env` rather than a literal URL, so the row carries
+no password. The writer keeps the document out of the repo's query log and
+its query telemetry, and its output names roles, tables and operations but
+never metadata values.
+
+Every run prints the changed sections and tables and each widening (a new
+grant, a filter or check removed or changed, select columns added,
+aggregations allowed, `inherited_roles` changed) before it writes. These
+lines are reports, not refusals: read them on a `--dry-run` before a real
+run. `--allow-denied` writes permissions Authzura denies; a Hasura engine
+reading the same row still enforces them. Validation covers one source, so
+a directory whose other sources hold tables or functions is refused unless
+`--allow-unvalidated-sources` is given. See
+[Applying metadata](metadata-apply.md) for the flags and output.
+
 ## Revocation is bounded by `max_staleness`
 
 When a reload fails, the active generation keeps serving reads until it has
@@ -318,8 +351,11 @@ These variables configure the suite:
 - `AUTHZURA_PARITY_DB_URL`, required
 - `AUTHZURA_PARITY_ADMIN_SECRET` and `AUTHZURA_PARITY_JWT_KEY`, whose
   defaults match `docker-compose.yml`
+- `AUTHZURA_PARITY_FRESH_HASURA_URL`, required by the metadata-apply
+  suite's fresh-engine case: the `hasura_fresh` service it starts itself
+  (`http://localhost:8082` with `docker-compose.yml`)
 
-The two URLs have no defaults, so a run never reaches a Hasura or a
+The URLs have no defaults, so a run never reaches a Hasura or a
 Postgres you did not name: without them it fails at once, before it
 contacts anything.
 

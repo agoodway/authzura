@@ -49,6 +49,9 @@ enforce is denied. Full docs: the `Authzura` moduledoc and `docs/guides/`.
 - `input_index_pushdown: true` is opt-in: it gives index speed to AND-ed
   `_eq` and `_in` (100 values or fewer) and accepts a timing side channel. See
   the Security guide before enabling it.
+- Never hand-edit `hdb_catalog.hdb_metadata`. Change the Hasura metadata
+  directory and apply it with `mix authzura.metadata.apply`, or with
+  `Authzura.Sources.Hasura.Apply.run/2` from a release.
 
 ## Errors
 

@@ -91,7 +91,8 @@ defmodule Authzura.HasuraFixture do
 
   @doc """
   Replaces the single `hdb_catalog.hdb_metadata` row with `metadata` at
-  `resource_version`. Test fixture only: the library never writes the catalog.
+  `resource_version`, writing the row directly (no version check, no
+  notification). Test fixture only.
   """
   @spec put_metadata!(module(), map(), integer()) :: :ok
   def put_metadata!(repo, metadata, resource_version \\ 1) when is_map(metadata) do
@@ -103,6 +104,67 @@ defmodule Authzura.HasuraFixture do
     )
 
     :ok
+  end
+
+  @doc "Drops the `hdb_catalog` schema and everything in it."
+  @spec drop_catalog!(module()) :: :ok
+  def drop_catalog!(repo) do
+    repo.query!("DROP SCHEMA IF EXISTS hdb_catalog CASCADE")
+    :ok
+  end
+
+  @doc """
+  Replaces `hdb_catalog` with the stand-in the test migration builds: only an
+  empty `hdb_metadata` table.
+  """
+  @spec reset_catalog!(module()) :: :ok
+  def reset_catalog!(repo) do
+    drop_catalog!(repo)
+    repo.query!("CREATE SCHEMA hdb_catalog")
+
+    repo.query!("""
+    CREATE TABLE hdb_catalog.hdb_metadata (
+      id integer PRIMARY KEY,
+      metadata json NOT NULL,
+      resource_version integer NOT NULL DEFAULT 1
+    )
+    """)
+
+    :ok
+  end
+
+  @doc "Runs `sql` with `params` and returns the result rows."
+  @spec rows!(module(), String.t(), list()) :: [list()]
+  def rows!(repo, sql, params \\ []), do: repo.query!(sql, params).rows
+
+  @doc """
+  The stored `hdb_catalog.hdb_metadata` row of `repo`, decoded, with its
+  `resource_version`. Raises unless exactly one row is stored.
+  """
+  @spec stored!(module()) :: {map(), integer()}
+  def stored!(repo) do
+    [[document, version]] =
+      rows!(repo, "SELECT metadata::jsonb, resource_version FROM hdb_catalog.hdb_metadata")
+
+    {document, version}
+  end
+
+  @doc """
+  Writes `metadata` (a format v3 document, as `metadata/2` builds) to `dir`
+  as a Hasura metadata directory and returns `dir`: `version.yaml`,
+  `databases/databases.yaml` and, when present, `inherited_roles.yaml`. JSON
+  is YAML, so each file holds the JSON encoding.
+  """
+  @spec write_project!(Path.t(), map()) :: Path.t()
+  def write_project!(dir, %{"version" => version, "sources" => sources} = metadata) do
+    File.mkdir_p!(Path.join(dir, "databases"))
+    File.write!(Path.join(dir, "version.yaml"), "version: #{version}\n")
+    File.write!(Path.join([dir, "databases", "databases.yaml"]), Jason.encode!(sources))
+
+    with %{"inherited_roles" => roles} <- metadata,
+         do: File.write!(Path.join(dir, "inherited_roles.yaml"), Jason.encode!(roles))
+
+    dir
   end
 
   @doc """
@@ -165,6 +227,10 @@ defmodule Authzura.HasuraFixture do
     {:ok, session} = Session.new(Map.put(vars, "x-hasura-role", role), [])
     session
   end
+
+  @doc "Reads and decodes the JSON file at `path`."
+  @spec read_json!(Path.t()) :: term()
+  def read_json!(path), do: path |> File.read!() |> Jason.decode!()
 
   defp put_functions(source, nil), do: source
   defp put_functions(source, functions), do: Map.put(source, "functions", json(functions))

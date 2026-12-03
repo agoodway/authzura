@@ -1,0 +1,57 @@
+table:
+  name: t1
+  schema: public
+configuration:
+  custom_root_fields: {}
+  custom_column_names: {}
+  column_config: {}
+object_relationships:
+  - name: t2
+    using:
+      manual_configuration:
+        remote_table: t2
+        column_mapping:
+          id: id
+array_relationships: []
+computed_fields:
+  - name: t2_rows
+    definition:
+      function: get_t2
+    comment: null
+insert_permissions:
+  - role: user
+    permission:
+      check: {}
+      columns: '*'
+      backend_only: false
+select_permissions:
+  - role: user
+    permission:
+      columns: '*'
+      filter:
+        $or:
+          - id:
+              _eq: X-Hasura-User-Id
+          - _exists:
+              _table: t2
+              _where: {}
+      allow_aggregations: false
+      computed_fields: []
+  - role: editor
+    permission:
+      columns:
+        - id
+      filter: {}
+      limit: 100
+      allow_aggregations: true
+      query_root_fields:
+        - select
+        - select_by_pk
+      subscription_root_fields: []
+update_permissions:
+  - role: user
+    permission:
+      columns: '*'
+      filter: {}
+      set: {}
+delete_permissions: []

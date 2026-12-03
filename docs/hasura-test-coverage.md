@@ -22,10 +22,10 @@ compatibility claim can be audited.
   them with `mix test --only hasura_divergence --include skip`.
 - The opt-in parity suite in `test/parity/` runs the same reads through a
   real Hasura v2.51.6 and compares the results; see
-  [Running parity tests](guides/security.md#running-parity-tests). Its
-  first run found that Hasura rejects any predicate on a `json` column in a
-  permission (`_is_null` included) as inconsistent metadata. Authzura now
-  denies such a permission at load with `{:unsupported, :json_column}`
+  [Running parity tests](guides/security.md#running-parity-tests). Hasura
+  rejects any predicate on a `json` column in a permission (`_is_null`
+  included) as inconsistent metadata, so Authzura denies such a permission
+  at load with `{:unsupported, :json_column}`
   (`test/authzura/sources/hasura/bool_exp_test.exs`,
   `test/integration/row_filter_test.exs`,
   `test/parity/select_parity_test.exs`).
@@ -225,3 +225,89 @@ Hasura select-permission-related tests that were reviewed and not ported.
 | `lib/api-tests/src/Test/Mutations/{Delete,Update}/ValidationSpec.hs`, `Regression/InsertOnConflict8260Spec.hs` | writes: the select permission is only a precondition for mutation validation |
 | `lib/api-tests/src/Test/Schema/ComputedFields/TableSpec.hs` | computed fields |
 | `lib/api-tests/src/Test/Regression/RemoteRelationshipStringifyNum8387Spec.hs`, `Schema/RemoteRelationships/XToDBArrayRelationshipSpec.hs` | remote relationships |
+
+## Metadata apply
+
+`mix authzura.metadata.apply` (`Authzura.Sources.Hasura.Apply`) reads a
+Hasura metadata directory the way the Hasura CLI does and stores it the way
+the engine does. The CLI side is checked against the CLI's own build-test
+goldens, read at
+[v2.50.1](https://github.com/hasura/graphql-engine/tree/v2.50.1/cli). Paths
+below are relative to that `cli/` directory. The fixtures are copied under
+`test/fixtures/hasura_cli/`, each with a `SOURCE` file naming its upstream path (Apache-2.0).
+
+### Ported CLI tests
+
+| CLI test data | Test |
+|---|---|
+| `internal/metadataobject/sources/testdata/build_test/t1` | `test/authzura/sources/hasura/project_test.exs` "sources t1: include layout, both !include forms, directory names with spaces"; `normalize_test.exs` "upstream sources/t1 refuses" (it holds sections Authzura does not write) |
+| `internal/metadataobject/allowlist/testdata/build_test/t1`, `t2` | `project_test.exs` "allowlist t1", "allowlist t2" |
+| `internal/metadataobject/api_limits/testdata/build_test/t1` | `project_test.exs` "api_limits t1" |
+| `internal/metadataobject/backend_configs/testdata/build_test/t1` | `project_test.exs` "backend_configs t1" |
+| `internal/metadataobject/cron_triggers/testdata/build_test/t1`, `t2` | `project_test.exs` "cron_triggers t1", "cron_triggers t2" |
+| `internal/metadataobject/graphql_schema_introspection/testdata/build_test/t1` | `project_test.exs` "graphql_schema_introspection t1" |
+| `internal/metadataobject/inherited_roles/testdata/build_test/t1` | `project_test.exs` "inherited_roles t1" |
+| `internal/metadataobject/metrics_config/testdata/build_test/t1` | `project_test.exs` "metrics_config t1" |
+| `internal/metadataobject/network/testdata/build_test/t1`, `t2` | `project_test.exs` "network t1", "network t2" |
+| `internal/metadataobject/opentelemetry/testdata/build_test/t1` | `project_test.exs` "opentelemetry t1" |
+| `internal/metadataobject/querycollections/testdata/build_test/t1`, `t2` | `project_test.exs` "querycollections t1", "querycollections t2" |
+| `internal/metadataobject/remoteschemas/testdata/build_test/t1` to `t4` | `project_test.exs` "remoteschemas t1" to "remoteschemas t4" |
+| `internal/metadataobject/rest_endpoints/testdata/build_test/t1` | `project_test.exs` "rest_endpoints t1" |
+| `internal/metadataobject/version/testdata/build_test/t1` | `project_test.exs` "version t1" |
+| `pkg/metadata/testdata/projectv3` (actions removed), with `metadata_parse_test/config-v3.project.want.generated.golden.json` | `project_test.exs` "projectv3 without actions matches the CLI's merged document" |
+| `internal/metadataobject/sources/testdata/build_test/t1`, trimmed to supported sections (`test/fixtures/metadata/supported/`) | `normalize_test.exs` "supported fixture normalizes to want.json"; the parity suite below |
+
+### CLI tests left out
+
+| CLI test data | Reason |
+|---|---|
+| `internal/metadataobject/*/testdata/export_test`, `internal/metadataobject/tables/testdata/v3_export_test`, `internal/metadataobject/allowlist/testdata/write_diff`, `pkg/metadata/testdata/metadata_export_test`, `pkg/metadata/testdata/metadata_diff_test` | the reverse direction (server JSON to files, and diffs between them); Authzura only builds the document from files. The `export_test` goldens are also not used as references for the server-shaped JSON the writer stores: that is a deliberate deviation, since the parity suite below checks the stored row against the real engine instead |
+| `internal/metadataobject/actions/testdata/build`, `export` | actions are built by the CLI's `cli-ext` plugin (GraphQL SDL to JSON); Authzura refuses actions or, with `--skip-actions`, keeps the stored ones |
+| `internal/metadataobject/tables/testdata/build_test/t1`, `internal/metadataobject/functions/testdata/build_test/t1`, `t2` | the config v2 layout (top-level `tables.yaml` and `functions.yaml`); Authzura applies metadata version 3, where `sources/t1` covers tables and functions |
+| `internal/metadataobject/version/testdata/v3_metadata_v2_config_build_test`, `pkg/metadata/testdata/projectv2*`, `projectv3-file-mode-*`, `metadata_parse_test/config-v2*` | CLI project configuration (config v2, JSON and YAML file modes), not the metadata directory |
+| `pkg/metadata/testdata/get_inconsistent_metadata_test` | a server API response; the parity suite asks the engine itself |
+
+### Parity with the engine
+
+`test/parity/metadata_apply_parity_test.exs` (opt-in, tag `:hasura_parity`)
+applies the supported fixture and the parity suite's fixture metadata to
+the parity database with the writer, then makes Hasura v2.51.6 reload it.
+The engine must report it consistent and export the row the writer wrote,
+Hasura's own `replace_metadata` of that row must store it again, and a
+second apply over the engine-written row must be `unchanged`. The supported
+fixture carries the empty `actions.yaml` and `actions.graphql` the CLI
+exports, applied without `--skip-actions`. A fresh-engine case bootstraps
+`hdb_catalog` on an empty database with the writer and starts
+`docker-compose.yml`'s `hasura_fresh` on it, which must boot healthy and
+consistent. Besides the variables in
+[Running parity tests](guides/security.md#running-parity-tests), it needs
+`AUTHZURA_PARITY_FRESH_HASURA_URL` (`http://localhost:8082` with the
+compose file) and starts and removes `hasura_fresh` itself, after creating
+its database.
+
+The engine rewrites the stored row with its own serialization on every
+`reload_metadata` and `replace_metadata`, so the suite compares against the
+row the writer wrote. The engine stores four `HashSet`s in hash order, and
+a member set equal to the stored one keeps the stored order in
+normalization, so a row the engine wrote applies as `unchanged`:
+
+- `query_root_fields` and `subscription_root_fields` have a fixed hash order
+  for each enum, which normalization writes (`normalize_test.exs` "root
+  fields are stored in the engine's hash order", "root fields keep the
+  stored order of the same members"). The supported fixture holds every
+  member of both, and the suite compares them exactly, so an engine with
+  another order fails it.
+- An inherited role's `role_set` and a source's `connection_set` are hashed
+  by their text, which Authzura does not compute: normalization keeps the
+  input order (`normalize_test.exs` "a role_set keeps the stored order of
+  the same set", "a connection_set keeps the stored order of the same
+  members"). The suite compares these two sets as sets, and pins the order
+  the engine gives the supported fixture's two-member `role_set` and
+  `connection_set`.
+
+The concurrent-writer case needs no engine and runs in the default suite:
+`test/authzura/sources/hasura/apply_test.exs` "one applies and the other gets
+a version conflict". The release path is covered by
+`test/mix/tasks/authzura_check_host_test.exs` (tag `:host_app`), which builds
+a release of a fixture host and runs its `apply_metadata/0` with `bin/host
+eval`.

@@ -83,6 +83,20 @@ defmodule Authzura.Sources.Hasura.Metadata do
   }
   @limits %{binding_depth: 15, syntactic_depth: 32, nodes: 1000}
 
+  @doc "The permission sections of a table entry and the operation each grants."
+  @spec operations() :: [{String.t(), Permission.operation()}]
+  def operations, do: @operations
+
+  @postgres_kinds ["postgres", "pg"]
+
+  @doc "The source `kind` values that name a Postgres source (`\"postgres\"` is the default)."
+  @spec postgres_kinds() :: [String.t()]
+  def postgres_kinds, do: @postgres_kinds
+
+  @doc "A `schema.name` label for a table or function reference."
+  @spec label({String.t(), String.t()}) :: String.t()
+  def label({schema, name}), do: "#{schema}.#{name}"
+
   @typedoc "Introspected tables keyed by reference."
   @type tables :: %{Table.table_ref() => Table.t()}
 

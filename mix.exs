@@ -13,7 +13,9 @@ defmodule Authzura.MixProject do
       deps: deps(),
       elixirc_paths: elixirc_paths(Mix.env()),
       test_ignore_filters: [
-        ~r{^test/parity/reviewed_divergences\.exs$}
+        ~r{^test/parity/reviewed_divergences\.exs$},
+        # Host projects the host_app tests build, not test files.
+        ~r{^test/fixtures/}
       ],
       aliases: aliases(),
       test_coverage: [tool: ExCoveralls],
@@ -66,6 +68,9 @@ defmodule Authzura.MixProject do
 
       # Optional
       {:jose, "~> 1.11", optional: true},
+      # Pinned to the minor releases the metadata reader is checked against.
+      {:yaml_elixir, "~> 2.12.0", optional: true},
+      {:yamerl, "~> 0.10.0", optional: true},
 
       # Dev/Test
       {:req, "~> 0.5", only: [:test, :bench]},
@@ -127,6 +132,7 @@ defmodule Authzura.MixProject do
         "docs/guides/querying.md",
         "docs/guides/security.md",
         "docs/guides/compatibility.md",
+        "docs/guides/metadata-apply.md",
         "CHANGELOG.md"
       ],
       groups_for_extras: [
@@ -151,7 +157,14 @@ defmodule Authzura.MixProject do
           Authzura.Adapters.Postgres,
           Authzura.Adapters.Postgres.Citext
         ],
-        "Mix tasks": [Mix.Tasks.Authzura.Check],
+        "Metadata apply": [
+          Authzura.Sources.Hasura.Apply,
+          Authzura.Sources.Hasura.Apply.Result,
+          Authzura.Sources.Hasura.Catalog.Error,
+          Authzura.Sources.Hasura.Project.Error,
+          Authzura.Sources.Hasura.Normalize.Error
+        ],
+        "Mix tasks": [Mix.Tasks.Authzura.Check, Mix.Tasks.Authzura.Metadata.Apply],
         "Internals (implementation reference)": ~r/^Authzura\./
       ],
       source_ref: "v#{@version}"

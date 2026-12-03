@@ -1,0 +1,10 @@
+table:
+  name: articles
+  schema: public
+select_permissions:
+  - role: user
+    permission:
+      columns:
+        - id
+        - title
+      filter: {}

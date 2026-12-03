@@ -10,8 +10,9 @@ Authzura reads the permission metadata of a Hasura v2 project from
 `hdb_catalog` and applies it to your Ecto queries: row filters, columns,
 limits, root fields and relationship preloads. It is read-only and deny by
 default: anything it cannot enforce is refused, never approximated. There are
-no migrations, because Authzura only reads Hasura's metadata and never writes
-to your database.
+no migrations: at runtime Authzura only reads Hasura's metadata and never
+writes to your database. The optional `mix authzura.metadata.apply` task is the
+one writer, and you run it yourself.
 
 ## Installation
 
@@ -94,6 +95,18 @@ request = %{"columns" => ["id", "title"], "filter" => %{"status" => %{"_eq" => "
 
 {:ok, input_rows} = Authzura.all_input(Article, session, request, instance: MyApp.Authz)
 ```
+
+## Applying metadata
+
+`mix authzura.metadata.apply` writes a Hasura v2 metadata directory into
+`hdb_catalog` without a Hasura server; it needs `{:yaml_elixir, "~> 2.12"}`.
+
+```bash
+mix authzura.metadata.apply --repo MyApp.Repo --dir hasura/metadata --dry-run
+```
+
+See [Applying metadata](docs/guides/metadata-apply.md) for flags, output,
+privileges and releases.
 
 ## Documentation
 

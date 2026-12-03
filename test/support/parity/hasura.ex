@@ -73,6 +73,15 @@ defmodule Authzura.Parity.Hasura do
       timeout: @request_timeout
     }
 
+  @doc """
+  The fresh-engine Hasura, `docker-compose.yml`'s `hasura_fresh`:
+  `AUTHZURA_PARITY_FRESH_HASURA_URL` (required, no default) with the parity
+  admin secret and timeout.
+  """
+  @spec fresh_target() :: target()
+  def fresh_target,
+    do: %{parity_target() | url: Guard.env!("AUTHZURA_PARITY_FRESH_HASURA_URL")}
+
   @doc "The HS256 key Hasura verifies JWTs with."
   @spec jwt_key() :: String.t()
   def jwt_key,
@@ -124,6 +133,30 @@ defmodule Authzura.Parity.Hasura do
       {:ok, %Response{status: 200}} -> :ok
       {:ok, %Response{status: status, body: body}} -> {:error, {status, body}}
       error -> error
+    end
+  end
+
+  @doc """
+  Makes Hasura reload its metadata from `hdb_catalog.hdb_metadata` through
+  `reload_metadata`.
+  """
+  @spec reload_metadata(target()) :: :ok | {:error, term()}
+  def reload_metadata(target \\ parity_target()) do
+    case metadata_request(target, %{type: "reload_metadata", args: %{}}) do
+      {:ok, %Response{status: 200}} -> :ok
+      other -> {:error, other}
+    end
+  end
+
+  @doc """
+  Hasura's consistency report through `get_inconsistent_metadata`:
+  `%{"is_consistent" => boolean(), "inconsistent_objects" => [map()]}`.
+  """
+  @spec inconsistent_metadata(target()) :: {:ok, map()} | {:error, term()}
+  def inconsistent_metadata(target \\ parity_target()) do
+    case metadata_request(target, %{type: "get_inconsistent_metadata", args: %{}}) do
+      {:ok, %Response{status: 200, body: report}} -> {:ok, report}
+      other -> {:error, other}
     end
   end
 

@@ -1,0 +1,8 @@
+function:
+  name: get_t1
+  schema: public
+configuration:
+  exposed_as: query
+  custom_root_fields: {}
+permissions:
+  - role: user

@@ -53,12 +53,13 @@ defmodule Mix.Tasks.Authzura.Check do
   use Mix.Task
 
   alias Authzura.Adapters.Postgres
-  alias Authzura.Model.{Diagnostic, Permission, Snapshot}
+  alias Authzura.DiagnosticFormat
+  alias Authzura.MixTask
+  alias Authzura.Model.{Diagnostic, Snapshot}
   alias Authzura.Sources.Hasura
-  alias Authzura.{Store, Validator}
+  alias Authzura.Validator
 
   @switches [repo: :string, metadata_repo: :string, source: :string, strict: :boolean]
-  @hint "Check the repo's connection settings and that hdb_catalog exists."
   @usage "usage: mix authzura.check --repo MyApp.Repo [--metadata-repo R] [--source default] [--strict]"
 
   @doc "Runs the check; see the moduledoc."
@@ -72,7 +73,7 @@ defmodule Mix.Tasks.Authzura.Check do
 
     {repo, metadata_repo, source, strict?} = settings(opts)
 
-    start([repo, metadata_repo])
+    MixTask.start([repo, metadata_repo])
 
     [repo: metadata_repo, data_repo: repo, source_name: source]
     |> Hasura.load()
@@ -93,49 +94,23 @@ defmodule Mix.Tasks.Authzura.Check do
   end
 
   defp settings(opts) do
-    repo = opts |> Keyword.get(:repo) |> repo!()
-    metadata_repo = opts |> Keyword.get(:metadata_repo) |> metadata_repo(repo)
+    repo = opts |> Keyword.get(:repo) |> MixTask.repo!(@usage)
+    metadata_repo = opts |> Keyword.get(:metadata_repo) |> MixTask.metadata_repo(repo, @usage)
 
     {repo, metadata_repo, Keyword.get(opts, :source, "default"),
      Keyword.get(opts, :strict, false)}
   end
 
-  defp repo!(nil), do: Mix.raise("--repo is required. #{@usage}")
-  defp repo!(name), do: name |> String.split(".") |> Module.concat() |> loaded!()
-
-  defp metadata_repo(nil, repo), do: repo
-  defp metadata_repo(name, _repo), do: repo!(name)
-
-  defp loaded!(repo) do
-    case Code.ensure_loaded(repo) do
-      {:module, ^repo} -> repo
-      {:error, _reason} -> Mix.raise("Missing repo #{inspect(repo)}: module is not available")
-    end
-  end
-
-  defp start(repos) do
-    {:ok, _apps} = Application.ensure_all_started([:ecto_sql, :postgrex])
-    repos |> Enum.uniq() |> Enum.each(&start_repo/1)
-  end
-
-  defp start_repo(repo) do
-    case repo.start_link(pool_size: 2, log: false) do
-      {:ok, _pid} -> :ok
-      {:error, {:already_started, _pid}} -> :ok
-      {:error, reason} -> Mix.raise("could not start #{inspect(repo)}: #{kind(reason)}. #{@hint}")
-    end
-  end
-
   # Reporting.
 
   defp report({:ok, %Snapshot{diagnostics: diagnostics} = snapshot}, strict?) do
-    Enum.each(diagnostics, &Mix.shell().info(line(&1)))
-    Mix.shell().info(summary(snapshot))
+    Enum.each(diagnostics, &Mix.shell().info(DiagnosticFormat.line(&1)))
+    Mix.shell().info(DiagnosticFormat.summary(snapshot))
     Enum.any?(diagnostics, &fails?(&1, strict?))
   end
 
   defp report({:error, reason}, _strict?) do
-    Mix.shell().error("load failed: #{kind(reason)}. #{@hint}")
+    Mix.shell().error("load failed: #{MixTask.kind(reason)}. #{MixTask.hint()}")
     true
   end
 
@@ -144,47 +119,4 @@ defmodule Mix.Tasks.Authzura.Check do
 
   defp finish(false), do: :ok
   defp finish(true), do: exit({:shutdown, 1})
-
-  defp kind(reason), do: reason |> Store.error_kind() |> inspect()
-
-  defp line(%Diagnostic{
-         severity: severity,
-         role: role,
-         table: table,
-         function: function,
-         operation: operation,
-         path: path,
-         reason: reason
-       }) do
-    "#{severity} #{part(role)} #{target(table, function)} #{part(operation)} #{path(path)}: #{inspect(reason)}"
-  end
-
-  defp part(nil), do: "-"
-  defp part(value), do: to_string(value)
-
-  # A table prints as `schema.name`, a function as `fn:schema.name`.
-  defp target(nil, nil), do: "-"
-  defp target(nil, function), do: "fn:" <> ref(function)
-  defp target(table, _function), do: ref(table)
-
-  defp ref({schema, name}), do: "#{schema}.#{name}"
-
-  defp path([]), do: "-"
-  defp path(path), do: Enum.join(path, ".")
-
-  defp summary(%Snapshot{
-         tables: tables,
-         permissions: permissions,
-         functions: functions,
-         diagnostics: diagnostics
-       }) do
-    selects =
-      permissions |> Map.values() |> Enum.filter(&match?(%Permission{operation: :select}, &1))
-
-    denied = Enum.count(selects, &match?(%Permission{status: {:denied, _}}, &1))
-    warnings = Enum.count(diagnostics, &match?(%Diagnostic{severity: :warning}, &1))
-
-    "#{map_size(tables)} tables, #{length(selects)} select permissions, " <>
-      "#{map_size(functions)} functions, #{denied} denied, #{warnings} warnings"
-  end
 end

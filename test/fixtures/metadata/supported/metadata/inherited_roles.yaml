@@ -1,0 +1,7 @@
+- role_name: staff
+  role_set:
+    - user
+    - editor
+- role_name: auditor
+  role_set:
+    - user

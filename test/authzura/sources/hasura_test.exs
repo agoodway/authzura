@@ -128,6 +128,83 @@ defmodule Authzura.Sources.HasuraTest do
     end
   end
 
+  describe "check_document/2" do
+    defp candidate(tables), do: HasuraFixture.metadata(tables)
+
+    defp grant(columns, filter \\ %{}, extra \\ %{}) do
+      %{
+        table: {"public", "articles"},
+        select_permissions: [
+          %{role: "user", permission: Map.merge(%{columns: columns, filter: filter}, extra)}
+        ]
+      }
+    end
+
+    defp checked_status(json) do
+      assert {:ok, %Snapshot{permissions: permissions}} =
+               Hasura.check_document(json, data_repo: Repo)
+
+      permissions[{"user", {"public", "articles"}, :select}].status
+    end
+
+    test "a valid document gives a validated snapshot with no deny" do
+      put([@articles])
+      json = candidate([@articles])
+      {:ok, stored} = Hasura.load(repo: Repo)
+
+      assert {:ok, %Snapshot{version: {:candidate, md5}} = snapshot} =
+               Hasura.check_document(json, data_repo: Repo)
+
+      assert md5 == Base.encode16(:crypto.hash(:md5, Jason.encode!(json)), case: :lower)
+      assert Map.keys(snapshot.permissions) == Map.keys(stored.permissions)
+      assert :ok = checked_status(json)
+    end
+
+    test "a selected column that does not exist is denied" do
+      assert {:denied, [%Diagnostic{reason: {:unknown_column, "nope"}}]} =
+               [grant(["id", "nope"])] |> candidate() |> checked_status()
+    end
+
+    test "an unknown filter field is denied" do
+      assert {:denied, [%Diagnostic{reason: {:unknown_field, "bogus"}}]} =
+               [grant("*", %{"bogus" => 1})] |> candidate() |> checked_status()
+    end
+
+    test "Validator runs" do
+      extra = %{query_root_fields: ["select_by_pk"]}
+
+      assert {:denied,
+              [
+                %Diagnostic{
+                  severity: :deny,
+                  role: "user",
+                  table: {"public", "articles"},
+                  operation: :select,
+                  path: ["query_root_fields"],
+                  reason: {:select_by_pk_without_primary_key, ["id"]}
+                }
+              ]} = [grant(["title"], %{}, extra)] |> candidate() |> checked_status()
+    end
+
+    test "unknown source name" do
+      assert {:error, :source_not_found} =
+               Hasura.check_document(candidate([@articles]),
+                 data_repo: Repo,
+                 source_name: "other"
+               )
+    end
+
+    test "non-postgres kind" do
+      json = put_in(candidate([@articles]), ["sources", Access.at(0), "kind"], "mssql")
+
+      assert {:error,
+              {:unsupported_source_kind, "mssql", [%Diagnostic{severity: :deny} = diagnostic]}} =
+               Hasura.check_document(json, data_repo: Repo)
+
+      assert diagnostic.reason == {:unsupported_source_kind, "mssql"}
+    end
+  end
+
   test "a missing hdb_catalog is an error" do
     put([@articles])
     Repo.query!("ALTER SCHEMA hdb_catalog RENAME TO hdb_catalog_hidden")

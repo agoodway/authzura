@@ -16,7 +16,7 @@ defmodule Authzura.ReadmeExamplesTest do
   alias Authzura.{HasuraFixture, Options}
   alias Authzura.Test.Schemas.Article
 
-  @guides ~w(configuration querying security compatibility)
+  @guides ~w(configuration querying security compatibility metadata-apply)
   @guide_paths Enum.map(@guides, &"docs/guides/#{&1}.md")
   @configuration File.read!("docs/guides/configuration.md")
   @documents Enum.map(["README.md" | @guide_paths], &File.read!/1)

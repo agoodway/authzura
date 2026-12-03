@@ -37,6 +37,30 @@ services:
       timeout: 3s
       retries: 30
 
+  # Metadata-apply parity suite only. The suite starts it itself, after it
+  # bootstraps the authzura_parity_fresh database it serves:
+  #   docker compose up -d --wait --no-deps --force-recreate hasura_fresh
+  # Its own profile keeps `docker compose --profile parity up` from starting
+  # it before that database exists.
+  hasura_fresh:
+    image: hasura/graphql-engine:v2.51.6
+    profiles: ["parity_fresh"]
+    ports:
+      - "127.0.0.1:8082:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      HASURA_GRAPHQL_DATABASE_URL: postgres://postgres:postgres@postgres:5432/authzura_parity_fresh
+      HASURA_GRAPHQL_ADMIN_SECRET: parity
+      HASURA_GRAPHQL_ENABLE_CONSOLE: "false"
+      HASURA_GRAPHQL_ENABLE_TELEMETRY: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:8080/healthz || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
   # Benchmark only (test harness): docker compose --profile bench up -d --wait hasura_bench
   # Needs the authzura_bench database, which `mix authzura.bench.seed` creates first.
   hasura_bench:

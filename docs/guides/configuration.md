@@ -121,8 +121,9 @@ is rebuilt only when something changed:
 
 ## Reload and status
 
-Call `Authzura.reload/1` as a deploy hook after `hasura metadata apply`, so
-the change applies at once instead of at the next poll:
+Call `Authzura.reload/1` as a deploy hook after `hasura metadata apply` or
+`mix authzura.metadata.apply`, so the change applies at once instead of at
+the next poll:
 
 ```elixir
 :ok = Authzura.reload(MyApp.Authz)
@@ -138,6 +139,8 @@ bounded error kind, never a raw database error.
 
 To check metadata before you depend on it, see
 [`mix authzura.check`](https://hexdocs.pm/authzura/Mix.Tasks.Authzura.Check.html).
+To write a metadata directory into `hdb_catalog` without a Hasura server,
+see [Applying metadata](metadata-apply.md).
 
 ## Testing
 
