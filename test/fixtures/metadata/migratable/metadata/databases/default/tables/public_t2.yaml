@@ -1,0 +1,25 @@
+table:
+  name: t2
+  schema: public
+select_permissions:
+  - role: user
+    permission:
+      columns:
+        - id
+      filter: {}
+      allow_aggregations: true
+      query_root_fields:
+        - select_by_pk
+        - select_aggregate
+        - select
+  - role: editor
+    permission:
+      columns:
+        - id
+      filter: {}
+      allow_aggregations: true
+      subscription_root_fields:
+        - select_by_pk
+        - select_stream
+        - select_aggregate
+        - select

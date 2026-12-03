@@ -153,8 +153,12 @@ defmodule Authzura.Adapters.PostgresTest do
     end
 
     test "citext compares case-insensitively", %{tables: t} do
+      # The operand's cast names the extension's schema, never the search_path.
+      cast = ~s(::"#{t["users"]["email"].type_schema}"."citext")
       assert {[1], sql} = run(t, "users", "email", :eq, {:session, "a@X.COM"})
-      assert sql =~ "::citext"
+      assert sql =~ cast
+      assert {[1], pinned} = run(t, "users", "email", :eq, {:session, "a@X.COM"}, :pinned)
+      assert pinned =~ cast
       assert {[1, 2], _} = run(t, "users", "email", :in, {:session, "{A@X.COM,B@x.com}"})
       assert {[2], _} = run(t, "users", "email", :like, {:session, "B@%"})
     end

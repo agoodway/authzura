@@ -218,6 +218,18 @@ defmodule Authzura do
     end)
   end
 
+  @typedoc """
+  What `write_scope/4` returns: the `target` and `check` queries (`nil` when
+  that phase does not apply), the writable physical `columns` and the cast
+  server `presets` keyed by physical column name.
+  """
+  @type write_scope :: %{
+          target: Ecto.Query.t() | nil,
+          check: Ecto.Query.t() | nil,
+          columns: [String.t()],
+          presets: %{String.t() => term()}
+        }
+
   @doc """
   Builds the target and post-write queries for the session's explicit table-write grant.
 
@@ -236,7 +248,7 @@ defmodule Authzura do
   the original filter. This function reads policy metadata and builds queries without executing SQL.
   """
   @spec write_scope(module(), Session.t(), :insert | :update | :delete, keyword()) ::
-          {:ok, WriteScope.t()} | {:error, reason()}
+          {:ok, write_scope()} | {:error, reason()}
   def write_scope(schema, %Session{} = session, operation, opts \\ []) when is_atom(schema) do
     opts = Options.write!(opts)
 

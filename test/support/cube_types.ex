@@ -31,3 +31,7 @@ defmodule Authzura.Test.CubeExtension do
 end
 
 Postgrex.Types.define(Authzura.Test.CubeTypes, [Authzura.Test.CubeExtension], [])
+
+# A types module that encodes and decodes `json` with Elixir's built-in
+# `JSON` instead of Postgrex's default `Jason`, as a host's types module may.
+Postgrex.Types.define(Authzura.Test.JSONTypes, [], json: JSON)

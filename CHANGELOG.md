@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Metadata migrations (see the Metadata migrations guide,
+  `docs/guides/metadata-migrations.md`). `use Authzura.Migration` adds Ecto
+  migration helpers (`transition/1`, `replace_source/2`, `replace_table/2`,
+  `replace_permission/4`, `replace_relationship/4`, `replace_function/2`,
+  `replace_function_permission/3`) that edit the metadata in
+  `hdb_catalog.hdb_metadata` with exact rollback: each step states the value
+  before (`from:`) and after (`to:`), up checks `from:`, down checks `to:`,
+  and a migration validates the whole document on its own connection inside
+  its transaction. Steps never cascade, and a refusal raises
+  `Authzura.Migration.Error`. `mix authzura.metadata.convert --dir DIR --repo
+  Repo` turns a metadata directory into a baseline migration, and
+  `mix authzura.gen.metadata_migration NAME --repo Repo` writes a migration
+  with `from:` read from the live row, with `--drop` adding an object's
+  dependents and warning about the permissions a drop breaks. Both are
+  Igniter tasks (`Igniter.Libs.Ecto.gen_migration/4` names, places and
+  formats the file), need the optional `igniter` dependency, take `--yes`,
+  and report refusals as Igniter issues. The converter validates the
+  configured `metadata_source`. `config :authzura, metadata: :migrations`
+  makes `mix authzura.metadata.apply` and `mix authzura.metadata.convert`
+  refuse. `Authzura.Sources.Hasura.Apply.run/2` reads no application
+  environment: it refuses when given `metadata: :migrations`, which the
+  apply task passes from that config. `config :authzura, metadata_source:`
+  names the source the helpers address (default `"default"`). A baseline
+  writes over the row Hasura seeds when it boots on an empty database.
 - `mix authzura.metadata.apply` writes a Hasura v2 metadata directory into
   `hdb_catalog.hdb_metadata` without a Hasura server, and
   `Authzura.Sources.Hasura.Apply.run/2` does the same from a release (see the
@@ -91,6 +115,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The metadata writer encodes the document once with `Jason` and stores
+  those bytes as text, so the stored `md5(metadata::text)` equals the
+  `{:candidate, md5}` version of `Authzura.Sources.Hasura.check_document/2`
+  whatever JSON library the repo's Postgrex types use. The writer's catalog
+  queries run through the repo module, so they follow `put_dynamic_repo/1`.
+- `Authzura.Sources.Hasura.load/1` and `version/1,2` apply the writer's
+  catalog-row rule: more than one `hdb_metadata` row, or a sole row whose id
+  is not 1, fails with `Authzura.Sources.Hasura.Catalog.Error`
+  (`:multiple_rows`, `:unexpected_row_id`) instead of reading the row with
+  the highest `resource_version`. The read that returns the metadata
+  document no longer logs or emits query telemetry.
+- A metadata migration that sets no `lock_timeout` (neither the migration
+  nor the session) writes under a 5 second one, and the value in force
+  before the write is put back after it.
+- A `citext` operand is cast to the extension's schema-qualified type
+  (`$1::"public"."citext"`), so the cast never resolves through
+  `search_path`.
+- `Authzura.Validator` denies select permissions on a table whose schema,
+  name or column name holds `"`, which Ecto cannot quote
+  (`{:unquotable_identifier, name}`), and a relationship to such a table is
+  not preloadable.
+- `mix authzura.check` and `mix authzura.metadata.apply` default `--source`
+  to `config :authzura, metadata_source:` (else `"default"`), the source
+  the migration tasks use.
 - perf: Fully liftable relationship permissions on `all_input/4` reads compile
   as joins inside the CASE fence; small `input-rel-permission` buffers fall
   from 3.9x to 1.0x Hasura and DB time from 2.2x to ~1.0x (CV 0.53,
@@ -186,6 +234,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- The security guide documents that Ecto logs data queries with their bound
+  parameters (session values, input literals) at the repo's `:log` level,
+  and how to keep them out of production logs (`repo_opts: [log: false]`).
 - Validated with `mix authzura.check`, installed as a dependency of a real
   application, against its Hasura v2 metadata: 215 tables, 900 select
   permissions, 0 denied, 37 warnings (20 ignored `computed_fields` grants, 17

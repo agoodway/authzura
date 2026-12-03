@@ -114,6 +114,7 @@ privileges and releases.
 - [Querying](docs/guides/querying.md): sessions and JWT, `all`, `one` and `scope`, untrusted input, preloads, errors
 - [Security](docs/guides/security.md): deny by default, unsupported features, side channels, input limits, Hasura compatibility
 - [Compatibility](docs/guides/compatibility.md): property, differential and benchmark evidence against Hasura
+- [Metadata migrations](docs/guides/metadata-migrations.md): edit stored Hasura metadata from Ecto migrations, with exact rollback
 - [`mix authzura.check`](https://hexdocs.pm/authzura/Mix.Tasks.Authzura.Check.html): validate your metadata in CI
 - [HexDocs](https://hexdocs.pm/authzura) for the API reference
 

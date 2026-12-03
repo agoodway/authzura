@@ -41,7 +41,8 @@ defmodule Authzura.Sources.Hasura.Apply.Result do
   (`Project.Error`) or normalized (`Normalize.Error`), the catalog refused the
   read or the write (`Catalog.Error`), validation reported denies or (with
   `:strict`) warnings, the source is missing, other sources hold tables or
-  functions that cannot be validated, or a database failure's bounded kind.
+  functions that cannot be validated, the host manages metadata in migrations
+  (`:managed_by_migrations`), or a database failure's bounded kind.
   """
   @type error ::
           Project.Error.t()
@@ -51,6 +52,7 @@ defmodule Authzura.Sources.Hasura.Apply.Result do
           | :warnings
           | :source_not_found
           | :unvalidated_sources
+          | :managed_by_migrations
           | Store.error_kind()
 
   @type widening ::

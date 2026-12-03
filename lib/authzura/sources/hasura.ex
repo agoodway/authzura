@@ -15,6 +15,12 @@ defmodule Authzura.Sources.Hasura do
   Only `postgres` sources are supported; any other `kind` fails the load with
   a `:deny` diagnostic naming it.
 
+  `hdb_catalog.hdb_metadata` must hold at most one row, with id 1, the rule
+  the metadata writer follows. Anything else fails the load with an
+  `Authzura.Sources.Hasura.Catalog.Error` (`:multiple_rows` or
+  `:unexpected_row_id`). The query that returns the metadata document is
+  neither logged nor in the repo's query telemetry.
+
   `load/1` returns the translated snapshot; like every source's, it is
   validated by the Store (`Authzura.Validator`) before it is published.
 
@@ -36,17 +42,17 @@ defmodule Authzura.Sources.Hasura do
   alias Authzura.Adapters.Postgres
   alias Authzura.AST
   alias Authzura.Model.{Diagnostic, Snapshot}
-  alias Authzura.Sources.Hasura.{BoolExp, Metadata}
+  alias Authzura.Sources.Hasura.{BoolExp, Catalog, Metadata}
   alias Authzura.Validator
 
-  @metadata_sql "SELECT metadata::jsonb, resource_version, md5(metadata::text) FROM hdb_catalog.hdb_metadata ORDER BY resource_version DESC LIMIT 1"
+  # Each catalog read returns every `hdb_metadata` row with its id first, so
+  # `Catalog.sole_row/1`, the writer's rule, picks the row.
+  @metadata_sql "SELECT id, metadata::jsonb, resource_version, md5(metadata::text) FROM hdb_catalog.hdb_metadata"
 
   @version_sql """
   WITH m AS (
-    SELECT metadata::jsonb AS md, resource_version, md5(metadata::text) AS digest
+    SELECT id, metadata::jsonb AS md, resource_version, md5(metadata::text) AS digest
     FROM hdb_catalog.hdb_metadata
-    ORDER BY resource_version DESC
-    LIMIT 1
   ), src AS (
     SELECT e.s
     FROM m,
@@ -77,7 +83,8 @@ defmodule Authzura.Sources.Hasura do
     ) r
     GROUP BY sch, nm
   )
-  SELECT m.resource_version,
+  SELECT m.id,
+         m.resource_version,
          m.digest,
          EXISTS (SELECT 1 FROM src),
          coalesce((SELECT s -> 'kind' FROM src), '"postgres"'::jsonb),
@@ -86,9 +93,11 @@ defmodule Authzura.Sources.Hasura do
   FROM m
   """
 
-  @resource_version_sql "SELECT resource_version, md5(metadata::text) FROM hdb_catalog.hdb_metadata ORDER BY resource_version DESC LIMIT 1"
+  @resource_version_sql "SELECT id, resource_version, md5(metadata::text) FROM hdb_catalog.hdb_metadata"
 
   @isolation "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+
+  @default_source "default"
 
   @typedoc "`resource_version` and the `md5` of the metadata document."
   @type metadata_version :: {integer(), String.t()}
@@ -116,23 +125,34 @@ defmodule Authzura.Sources.Hasura do
 
   The data tables are introspected from `:data_repo` in one read-only
   transaction, then translated and validated exactly as `load/1` does. The
-  version is `{:candidate, md5}`, the lowercase hex `md5` of
-  `Jason.encode!(json)`. Options: `:data_repo` (required), `:source_name`
-  (default `"default"`) and `:adapter` (default `Authzura.Adapters.Postgres`).
+  version is `{:candidate, md5}`, the lowercase hex `md5` of the bytes a
+  write stores for `json` (its `Jason` encoding), so it equals the stored
+  `md5(metadata::text)` once `json` is written. Options: `:data_repo` (required), `:transaction`
+  (see below), `:source_name` (default `"default"`) and `:adapter` (default
+  `Authzura.Adapters.Postgres`).
 
   It returns `{:ok, snapshot}` even when `snapshot.diagnostics` holds `deny`
   diagnostics; the caller decides whether a deny refuses the document.
   `{:error, reason}` means the document could not be checked at all.
+
+  `:transaction` picks where the introspection runs. `:own` (default) opens
+  the read-only snapshot above. `:current` runs on the caller's connection
+  and transaction, with no `SET TRANSACTION`, so tables the caller created
+  earlier in that transaction are visible; it raises `ArgumentError` when
+  `:data_repo` is not in a transaction. Any other `:transaction` value raises
+  `ArgumentError`. With `:current`, the caller owns the rollback after an
+  error.
   """
   @spec check_document(map(), keyword()) :: {:ok, Snapshot.t()} | {:error, term()}
   def check_document(json, opts) when is_map(json) do
     data_repo = Keyword.fetch!(opts, :data_repo)
-    name = Keyword.get(opts, :source_name, "default")
+    name = Keyword.get(opts, :source_name, @default_source)
     adapter = Keyword.get(opts, :adapter, Postgres)
     cfg = %{data_repo: data_repo, source_name: name, adapter: adapter}
+    transaction = opts |> Keyword.get(:transaction, :own) |> transaction!()
 
     with {:ok, %{tables: tables, fks: fks}} <-
-           read_only(data_repo, fn -> introspect_document(cfg, json) end) do
+           introspect_in(transaction, data_repo, fn -> introspect_document(cfg, json) end) do
       version = {:candidate, md5_hex(json)}
 
       {:ok,
@@ -143,7 +163,12 @@ defmodule Authzura.Sources.Hasura do
   end
 
   defp md5_hex(json),
-    do: :md5 |> :crypto.hash(Jason.encode!(json)) |> Base.encode16(case: :lower)
+    do: :md5 |> :crypto.hash(Catalog.encode(json)) |> Base.encode16(case: :lower)
+
+  @doc false
+  # The source name every caller falls back to when none is given or configured.
+  @spec default_source() :: String.t()
+  def default_source, do: @default_source
 
   @doc "Reads `{{resource_version, digest}, fingerprint}` outside any transaction, with no cache."
   @spec version(keyword()) :: {:ok, version()} | {:error, term()}
@@ -177,7 +202,7 @@ defmodule Authzura.Sources.Hasura do
     %{
       repo: repo,
       data_repo: Keyword.get(opts, :data_repo, repo),
-      source_name: Keyword.get(opts, :source_name, "default"),
+      source_name: Keyword.get(opts, :source_name, @default_source),
       adapter: Keyword.get(opts, :adapter, Postgres),
       max_retries: Keyword.get(opts, :max_retries, 3),
       before_verify: Keyword.get(opts, :before_verify)
@@ -324,7 +349,7 @@ defmodule Authzura.Sources.Hasura do
 
   defp read_resource_version(repo),
     do:
-      query_row(repo, @resource_version_sql, [], fn [resource_version, digest] ->
+      query_row(repo, @resource_version_sql, [], [], fn [resource_version, digest] ->
         {:ok, {resource_version, digest}}
       end)
 
@@ -332,7 +357,7 @@ defmodule Authzura.Sources.Hasura do
   # extracted in SQL. It must mirror BoolExp.table_ref/1: a bare string is a
   # table in "public", and a missing schema defaults to "public".
   defp read_version_source(repo, source_name),
-    do: query_row(repo, @version_sql, [source_name], &version_source_row/1)
+    do: query_row(repo, @version_sql, [source_name], [], &version_source_row/1)
 
   defp version_source_row([resource_version, digest, true, kind, schemas, names]),
     do: {:ok, {{resource_version, digest}, kind, Enum.zip(schemas, names)}}
@@ -344,18 +369,38 @@ defmodule Authzura.Sources.Hasura do
 
   defp read_metadata(repo),
     do:
-      query_row(repo, @metadata_sql, [], fn [json, resource_version, digest] ->
+      query_row(repo, @metadata_sql, [], Catalog.quiet([]), fn [json, resource_version, digest] ->
         {:ok, {json, {resource_version, digest}}}
       end)
 
-  # One catalog row decoded by `decode`; no row means no metadata.
-  defp query_row(repo, sql, params, decode) do
-    case repo.query(sql, params) do
-      {:ok, %{rows: [row]}} -> decode.(row)
-      {:ok, %{rows: []}} -> {:error, :no_metadata}
+  # The catalog row, chosen by `Catalog.sole_row/1` and decoded without its id
+  # by `decode`; no row means no metadata. Only the read that returns the
+  # document is quiet: the version reads return no metadata value.
+  defp query_row(repo, sql, params, opts, decode) do
+    with {:ok, %{rows: rows}} <- repo.query(sql, params, opts),
+         {:ok, [_id | row]} <- Catalog.sole_row(rows) do
+      decode.(row)
+    else
+      {:ok, nil} -> {:error, :no_metadata}
       {:error, _reason} = error -> error
     end
   end
+
+  defp introspect_in(:own, repo, fun), do: read_only(repo, fun)
+
+  defp introspect_in(:current, repo, fun),
+    do: current_transaction(repo, repo.in_transaction?(), fun)
+
+  defp transaction!(transaction) when transaction in [:own, :current], do: transaction
+
+  defp transaction!(other),
+    do: raise(ArgumentError, "transaction must be :own or :current, got: #{inspect(other)}")
+
+  defp current_transaction(_repo, true, fun), do: fun.()
+
+  defp current_transaction(repo, false, _fun),
+    do:
+      raise(ArgumentError, "transaction: :current needs #{inspect(repo)} to be in a transaction")
 
   defp read_only(repo, fun) do
     repo.transaction(fn ->

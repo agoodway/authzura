@@ -40,12 +40,20 @@ defmodule Authzura.Validator do
       (introspection asks the repo's types module), so it gets no warning and is selected by
       default.
 
+    * **Unquotable names.** Ecto raises, when it builds a query, on a schema,
+      table or column name holding `"`. A table with such a name (its schema,
+      its own name or a column's) has every `:ok` select permission denied,
+      path `[]`, reason `{:unquotable_identifier, name}`. A relationship to
+      it is a `:warning` with the same reason and stays not preloadable, and
+      a filter through such a relationship is denied as `{:unknown_table, ref}`.
+
   Everything else is returned unchanged. Diagnostics are appended in table,
   relationship and permission-key order, so the result is deterministic.
   """
 
   alias Authzura.Compiler
   alias Authzura.Model.{Column, Diagnostic, Permission, Relationship, Snapshot, Table}
+  alias Authzura.Util
 
   # smallint, integer and bigint all bind as `bigint[]`.
   @integer_kinds Column.integer_kinds()
@@ -56,8 +64,12 @@ defmodule Authzura.Validator do
         %Snapshot{tables: tables, permissions: permissions, diagnostics: existing} = snapshot,
         adapter
       ) do
-    {checked, warnings} = collect(tables, &check_table(&1, tables, adapter))
-    {permissions, denials} = collect(permissions, &check_permission(&1, checked, adapter))
+    unquotable = unquotable_names(tables)
+    {checked, warnings} = collect(tables, &check_table(&1, tables, unquotable, adapter))
+    quotable = Map.drop(checked, Map.keys(unquotable))
+
+    {permissions, denials} =
+      collect(permissions, &check_permission(&1, {quotable, unquotable}, adapter))
 
     %{
       snapshot
@@ -96,17 +108,43 @@ defmodule Authzura.Validator do
     {Map.new(entries), List.flatten(diagnostics)}
   end
 
+  # Unquotable names: each table holding one, with the first such name.
+  defp unquotable_names(tables) do
+    for {ref, %Table{schema: schema, name: name, columns: columns}} <- tables,
+        bad = Enum.find([schema, name | Enum.sort(Map.keys(columns))], &(not Util.quotable?(&1))),
+        into: %{},
+        do: {ref, bad}
+  end
+
   # Relationship keys.
 
-  defp check_table({ref, %Table{relationships: relationships} = table}, tables, adapter) do
+  defp check_table(
+         {ref, %Table{relationships: relationships} = table},
+         tables,
+         unquotable,
+         adapter
+       ) do
     {relationships, warnings} =
-      collect(relationships, &check_relationship(&1, ref, table, tables, adapter))
+      collect(relationships, &check_relationship(&1, ref, table, {tables, unquotable}, adapter))
 
     {{ref, %{table | relationships: relationships}}, warnings}
   end
 
-  defp check_relationship({name, %Relationship{} = rel}, ref, table, tables, adapter) do
-    rel |> unsupported_key(table, tables, adapter) |> key_warning(name, rel, ref)
+  defp check_relationship(
+         {name, %Relationship{} = rel},
+         ref,
+         table,
+         {tables, unquotable},
+         adapter
+       ) do
+    rel |> relationship_issue(table, tables, unquotable, adapter) |> key_warning(name, rel, ref)
+  end
+
+  defp relationship_issue(%Relationship{target: target} = rel, table, tables, unquotable, adapter) do
+    case unquotable do
+      %{^target => name} -> {:unquotable_identifier, name}
+      %{} -> unsupported_key(rel, table, tables, adapter)
+    end
   end
 
   defp key_warning(nil, name, rel, _ref), do: {{name, %{rel | preloadable?: true}}, []}
@@ -176,10 +214,11 @@ defmodule Authzura.Validator do
 
   defp check_permission(
          {key, %Permission{operation: :select, status: :ok, role: role, table: ref} = perm},
-         tables,
+         {tables, unquotable},
          adapter
        ) do
-    with :ok <- by_pk_root(perm, tables),
+    with :ok <- quotable(ref, unquotable),
+         :ok <- by_pk_root(perm, tables),
          :ok <- filter_compiles(perm, tables, adapter) do
       {{key, perm}, []}
     else
@@ -198,6 +237,13 @@ defmodule Authzura.Validator do
   end
 
   defp check_permission({key, %Permission{} = perm}, _tables, _adapter), do: {{key, perm}, []}
+
+  defp quotable(ref, unquotable) do
+    case unquotable do
+      %{^ref => name} -> {:error, [], {:unquotable_identifier, name}}
+      %{} -> :ok
+    end
+  end
 
   # Hasura refuses, as inconsistent metadata, a `select_by_pk` root field
   # for a role that cannot select every primary key column (or on a table

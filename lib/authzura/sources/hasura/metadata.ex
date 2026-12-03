@@ -63,7 +63,7 @@ defmodule Authzura.Sources.Hasura.Metadata do
   alias Authzura.Util
 
   @max_pairs 8
-  @sections [{"object_relationships", :object}, {"array_relationships", :array}]
+  @relationship_sections [{"object_relationships", :object}, {"array_relationships", :array}]
   @operations [
     {"select_permissions", :select},
     {"insert_permissions", :insert},
@@ -86,6 +86,10 @@ defmodule Authzura.Sources.Hasura.Metadata do
   @doc "The permission sections of a table entry and the operation each grants."
   @spec operations() :: [{String.t(), Permission.operation()}]
   def operations, do: @operations
+
+  @doc "The relationship sections of a table entry and the kind each holds."
+  @spec relationship_sections() :: [{String.t(), :object | :array}]
+  def relationship_sections, do: @relationship_sections
 
   @postgres_kinds ["postgres", "pg"]
 
@@ -306,7 +310,7 @@ defmodule Authzura.Sources.Hasura.Metadata do
   defp table_relationships(ref, entries, tables, fks) do
     declared =
       for entry <- entries,
-          {section, kind} <- @sections,
+          {section, kind} <- @relationship_sections,
           {rel, index} <- entry |> list(section) |> Enum.with_index(),
           do: {section, kind, rel, index}
 

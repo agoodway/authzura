@@ -4,7 +4,7 @@ defmodule Mix.Tasks.Authzura.Check do
   @moduledoc """
   Loads a Hasura v2 project's permissions and reports what Authzura denies.
 
-      mix authzura.check --repo MyApp.Repo [--metadata-repo MyApp.MetadataRepo] [--source default] [--strict]
+      mix authzura.check --repo MyApp.Repo [--metadata-repo MyApp.MetadataRepo] [--source NAME] [--strict]
 
   The task starts the repo (and the metadata repo, when given), then runs
   `Authzura.Sources.Hasura.load/1` and `Authzura.Validator`, exactly as an
@@ -42,7 +42,8 @@ defmodule Mix.Tasks.Authzura.Check do
       holding the data tables
     * `--metadata-repo` - the repo holding `hdb_catalog.hdb_metadata`
       (default: `--repo`)
-    * `--source` - the Hasura source name (default `default`)
+    * `--source` - the Hasura source name (default: the configured
+      `config :authzura, metadata_source:`, else `default`)
     * `--strict` - fail on warnings too
   """
 
@@ -57,28 +58,27 @@ defmodule Mix.Tasks.Authzura.Check do
   alias Authzura.MixTask
   alias Authzura.Model.{Diagnostic, Snapshot}
   alias Authzura.Sources.Hasura
+  alias Authzura.Sources.Hasura.MigrationRunner
   alias Authzura.Validator
 
   @switches [repo: :string, metadata_repo: :string, source: :string, strict: :boolean]
-  @usage "usage: mix authzura.check --repo MyApp.Repo [--metadata-repo R] [--source default] [--strict]"
+  @usage "usage: mix authzura.check --repo MyApp.Repo [--metadata-repo R] [--source NAME] [--strict]"
 
   @doc "Runs the check; see the moduledoc."
   @impl Mix.Task
   @spec run([String.t()]) :: :ok
   def run(args) do
-    opts = parse(args)
+    {opts, %{}} = MixTask.parse!(args, @switches, [], @usage)
 
-    # Compiles and configures the host app, so its repo modules can be found.
-    Mix.Task.run("app.config")
+    {repo, metadata_repo} =
+      MixTask.boot!(Keyword.get(opts, :repo), Keyword.get(opts, :metadata_repo), @usage)
 
-    {repo, metadata_repo, source, strict?} = settings(opts)
-
-    MixTask.start([repo, metadata_repo])
+    source = Keyword.get_lazy(opts, :source, &MigrationRunner.source_name/0)
 
     [repo: metadata_repo, data_repo: repo, source_name: source]
     |> Hasura.load()
     |> validated()
-    |> report(strict?)
+    |> report(Keyword.get(opts, :strict, false))
     |> finish()
   end
 
@@ -86,26 +86,10 @@ defmodule Mix.Tasks.Authzura.Check do
   defp validated({:ok, %Snapshot{} = snapshot}), do: {:ok, Validator.validate(snapshot, Postgres)}
   defp validated(error), do: error
 
-  defp parse(args) do
-    case OptionParser.parse(args, strict: @switches) do
-      {opts, [], []} -> opts
-      _invalid -> Mix.raise("invalid arguments. #{@usage}")
-    end
-  end
-
-  defp settings(opts) do
-    repo = opts |> Keyword.get(:repo) |> MixTask.repo!(@usage)
-    metadata_repo = opts |> Keyword.get(:metadata_repo) |> MixTask.metadata_repo(repo, @usage)
-
-    {repo, metadata_repo, Keyword.get(opts, :source, "default"),
-     Keyword.get(opts, :strict, false)}
-  end
-
   # Reporting.
 
   defp report({:ok, %Snapshot{diagnostics: diagnostics} = snapshot}, strict?) do
-    Enum.each(diagnostics, &Mix.shell().info(DiagnosticFormat.line(&1)))
-    Mix.shell().info(DiagnosticFormat.summary(snapshot))
+    DiagnosticFormat.report(snapshot, &Mix.shell().info(&1))
     Enum.any?(diagnostics, &fails?(&1, strict?))
   end
 

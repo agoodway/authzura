@@ -71,9 +71,13 @@ defmodule Authzura.MixProject do
       # Pinned to the minor releases the metadata reader is checked against.
       {:yaml_elixir, "~> 2.12.0", optional: true},
       {:yamerl, "~> 0.10.0", optional: true},
+      # The metadata migration generators run as Igniter tasks.
+      {:igniter, "~> 0.8", optional: true},
 
       # Dev/Test
-      {:req, "~> 0.5", only: [:test, :bench]},
+      # Used by the tests and benches; optional with no :only, because
+      # Igniter depends on it in every environment.
+      {:req, "~> 0.5", optional: true},
       {:excoveralls, "~> 0.18.5", only: :test},
       {:stream_data, "~> 1.1", only: [:test, :bench]},
       {:benchee, "~> 1.5", only: [:test, :bench]},
@@ -133,6 +137,7 @@ defmodule Authzura.MixProject do
         "docs/guides/security.md",
         "docs/guides/compatibility.md",
         "docs/guides/metadata-apply.md",
+        "docs/guides/metadata-migrations.md",
         "CHANGELOG.md"
       ],
       groups_for_extras: [
@@ -164,7 +169,13 @@ defmodule Authzura.MixProject do
           Authzura.Sources.Hasura.Project.Error,
           Authzura.Sources.Hasura.Normalize.Error
         ],
-        "Mix tasks": [Mix.Tasks.Authzura.Check, Mix.Tasks.Authzura.Metadata.Apply],
+        "Metadata migrations": [Authzura.Migration, Authzura.Migration.Error],
+        "Mix tasks": [
+          Mix.Tasks.Authzura.Check,
+          Mix.Tasks.Authzura.Metadata.Apply,
+          Mix.Tasks.Authzura.Metadata.Convert,
+          Mix.Tasks.Authzura.Gen.MetadataMigration
+        ],
         "Internals (implementation reference)": ~r/^Authzura\./
       ],
       source_ref: "v#{@version}"

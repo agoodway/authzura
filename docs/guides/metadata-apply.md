@@ -6,6 +6,18 @@ the way the Hasura engine stores it, without a Hasura server. From a
 release, `Authzura.Sources.Hasura.Apply.run/2` does the same. At runtime
 Authzura only reads `hdb_catalog`; this is its one writer, and it is opt-in.
 
+To change metadata from Ecto migrations instead, with exact rollback, see
+[Metadata migrations](metadata-migrations.md). Once a host sets
+`config :authzura, metadata: :migrations`, this task and
+`Authzura.Sources.Hasura.Apply.run/2` refuse before reading the directory
+(`refused: metadata is managed by migrations`), so migration-made metadata is
+never overwritten from YAML. `Apply.run/2` reads that setting from its
+`:metadata` option, which the task fills from the configuration; a release
+passes `metadata: Application.get_env(:authzura, :metadata)`.
+`mix authzura.metadata.convert --dir DIR --repo MyApp.Repo` turns this
+directory into the baseline migration; it is an Igniter task, so it needs
+the optional `igniter` dependency and takes `--yes`.
+
 It needs the optional `yaml_elixir` dependency:
 
 ```elixir
@@ -24,17 +36,17 @@ mix authzura.metadata.apply --repo MyApp.Repo --dir hasura/metadata --dry-run
 mix authzura.metadata.apply --repo MyApp.Repo --dir hasura/metadata
 ```
 
-| Flag                          | Meaning                                                                                  |
-| ----------------------------- | ---------------------------------------------------------------------------------------- |
-| `--repo` (required)           | the data repo, the one holding the tables the directory is validated against             |
-| `--dir` (required)            | the Hasura metadata directory                                                            |
-| `--metadata-repo`             | the repo holding `hdb_catalog` (default: `--repo`)                                       |
-| `--source`                    | the Hasura source to validate (default `default`)                                        |
-| `--dry-run`                   | print what would change and write nothing                                                |
-| `--strict`                    | refuse when validation reports warnings                                                  |
-| `--skip-actions`              | ignore the directory's actions and keep the stored `actions` and `custom_types`          |
-| `--allow-denied`              | write even when validation reports denies                                                |
-| `--allow-unvalidated-sources` | write even when sources other than `--source` hold tables or functions                   |
+| Flag                          | Meaning                                                                                       |
+| ----------------------------- | --------------------------------------------------------------------------------------------- |
+| `--repo` (required)           | the data repo, the one holding the tables the directory is validated against                  |
+| `--dir` (required)            | the Hasura metadata directory                                                                 |
+| `--metadata-repo`             | the repo holding `hdb_catalog` (default: `--repo`)                                            |
+| `--source`                    | the Hasura source to validate (default: `config :authzura, metadata_source:`, else `default`) |
+| `--dry-run`                   | print what would change and write nothing                                                     |
+| `--strict`                    | refuse when validation reports warnings                                                       |
+| `--skip-actions`              | ignore the directory's actions and keep the stored `actions` and `custom_types`               |
+| `--allow-denied`              | write even when validation reports denies                                                     |
+| `--allow-unvalidated-sources` | write even when sources other than `--source` hold tables or functions                        |
 
 `Apply.run/2` takes the same settings as options. Its `:repo` is the repo
 holding `hdb_catalog` and `:data_repo` the one holding the tables, as for

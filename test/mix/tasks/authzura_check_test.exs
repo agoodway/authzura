@@ -4,7 +4,7 @@ defmodule Mix.Tasks.Authzura.CheckTest do
   import ExUnit.CaptureIO
   import ExUnit.CaptureLog
 
-  alias Authzura.HasuraFixture
+  alias Authzura.{HasuraFixture, MixTaskHelpers}
   alias Mix.Tasks.Authzura.Check
 
   @users {"public", "users"}
@@ -38,26 +38,8 @@ defmodule Mix.Tasks.Authzura.CheckTest do
 
   # The task's outcome (`:ok` or its exit value) and what it printed.
   defp run(args) do
-    parent = self()
-
-    errors =
-      capture_io(:stderr, fn ->
-        output =
-          capture_io(fn -> send(parent, {:outcome, exit_of(fn -> Check.run(args) end)}) end)
-
-        send(parent, {:output, output})
-      end)
-
-    assert_received {:outcome, outcome}
-    assert_received {:output, output}
+    {outcome, output, errors} = MixTaskHelpers.run_split(Check, args)
     {outcome, output <> errors}
-  end
-
-  defp exit_of(fun) do
-    fun.()
-    :ok
-  catch
-    :exit, reason -> reason
   end
 
   test "a denied select permission exits 1 and names the role, table and reason" do
@@ -130,6 +112,15 @@ defmodule Mix.Tasks.Authzura.CheckTest do
     put_metadata!([clean()])
 
     assert {{:shutdown, 1}, output} = run(@args ++ ["--source", "other"])
+    assert output =~ "source_not_found"
+  end
+
+  test "with no --source, loads the configured metadata_source" do
+    put_metadata!([clean()])
+    Application.put_env(:authzura, :metadata_source, "other")
+    on_exit(fn -> Application.delete_env(:authzura, :metadata_source) end)
+
+    assert {{:shutdown, 1}, output} = run(@args)
     assert output =~ "source_not_found"
   end
 

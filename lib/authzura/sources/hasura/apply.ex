@@ -10,7 +10,11 @@ defmodule Authzura.Sources.Hasura.Apply do
               required: true,
               doc: "The repo holding the tables the directory is validated against."
             ],
-            source_name: [type: :string, default: "default", doc: "The source to validate."],
+            source_name: [
+              type: :string,
+              default: Authzura.Sources.Hasura.default_source(),
+              doc: "The source to validate."
+            ],
             dry_run: [type: :boolean, default: false, doc: "Write nothing."],
             strict: [type: :boolean, default: false, doc: "Refuse on warnings."],
             skip_actions: [
@@ -24,6 +28,13 @@ defmodule Authzura.Sources.Hasura.Apply do
               type: :boolean,
               default: false,
               doc: "Write even when sources other than `:source_name` hold tables or functions."
+            ],
+            metadata: [
+              type: :any,
+              default: nil,
+              doc:
+                "The host's `config :authzura, :metadata` value, read by the caller. " <>
+                  "`:migrations` refuses: migration-made metadata is never overwritten from YAML."
             ],
             output: [type: {:fun, 1}, default: &IO.puts/1, doc: "Receives each output line."],
             # Test-only hook called after validation and the change summary,
@@ -44,6 +55,11 @@ defmodule Authzura.Sources.Hasura.Apply do
 
   The options match `Authzura.Sources.Hasura.load/1`: `:repo` holds
   `hdb_catalog` and `:data_repo` the tables. Both may be the same repo.
+
+  It refuses first, before reading the directory, when `:metadata` is
+  `:migrations` (the host sets `config :authzura, metadata: :migrations`):
+  migration-made metadata is never overwritten from YAML. The result is
+  `:refused` with the error `:managed_by_migrations`.
 
   It refuses, writing nothing, when the directory or the stored metadata holds
   something Authzura does not write, when validation reports a `deny` (unless
@@ -76,6 +92,7 @@ defmodule Authzura.Sources.Hasura.Apply do
       dry run: N tables changed (the changed sections are listed above it)
       refused: <reason> (an unreadable directory, a catalog at another
         version, an unknown source, N sources; only <name> can be validated)
+      refused: metadata is managed by migrations (config :authzura, metadata: :migrations)
       refused: M denied
       refused: W warnings
       failed: <catalog error message>
@@ -107,9 +124,18 @@ defmodule Authzura.Sources.Hasura.Apply do
   def run(dir, opts) do
     opts = options(opts)
 
+    with :ok <- unmanaged(opts),
+         {:ok, candidate} <- read(dir, opts) do
+      apply_candidate(candidate, opts)
+    else
+      {:error, %Result{} = result} -> result
+    end
+  end
+
+  defp read(dir, opts) do
     case Project.read(dir, skip_actions: opts.skip_actions) do
-      {:ok, candidate} -> apply_candidate(candidate, opts)
-      {:error, %Project.Error{} = error} -> refuse(opts, error)
+      {:ok, candidate} -> {:ok, candidate}
+      {:error, %Project.Error{} = error} -> {:error, refuse(opts, error)}
     end
   end
 
@@ -120,20 +146,54 @@ defmodule Authzura.Sources.Hasura.Apply do
 
   defp options(opts), do: opts |> NimbleOptions.validate!(@schema) |> Map.new()
 
-  defp apply_candidate(candidate, opts) do
-    with {:ok, baseline} <- baseline(opts),
+  @doc false
+  # The load stages every caller shares: the stored baseline, the normalized
+  # candidate, the single validated source and validation. Diagnostics go
+  # through `:output`. `{:error, :reported}` means a refusal or failure whose
+  # line `:output` already received.
+  @spec prepare(map(), keyword()) ::
+          {:ok,
+           %{
+             baseline: Baseline.t(),
+             document: map(),
+             diagnostics: [Authzura.Model.Diagnostic.t()]
+           }}
+          | {:error, :reported}
+  def prepare(candidate, opts) do
+    case load(candidate, options(opts)) do
+      {:ok, prepared} -> {:ok, prepared}
+      {:error, %Result{}} -> {:error, :reported}
+    end
+  end
+
+  defp load(candidate, opts) do
+    with :ok <- unmanaged(opts),
+         {:ok, baseline} <- baseline(opts),
          {:ok, document} <- normalize(candidate, baseline, opts),
          :ok <- validated_sources(document, opts),
-         {:ok, diagnostics} <- validate(document, opts),
+         {:ok, diagnostics} <- validate(document, opts) do
+      {:ok, %{baseline: baseline, document: document, diagnostics: diagnostics}}
+    end
+  end
+
+  defp apply_candidate(candidate, opts) do
+    with {:ok, %{baseline: baseline, document: document, diagnostics: diagnostics}} <-
+           load(candidate, opts),
          summary = report(document, baseline, opts),
          :ok <- gate(diagnostics, summary, opts) do
       write(document, baseline, result(diagnostics, summary), opts)
+    else
+      {:error, %Result{} = result} -> result
     end
-    |> unwrap()
   end
 
-  defp unwrap({:error, %Result{} = result}), do: result
-  defp unwrap(%Result{} = result), do: result
+  # A project whose metadata lives in migrations never takes a directory.
+  defp unmanaged(%{metadata: :migrations} = opts) do
+    line = "refused: metadata is managed by migrations (config :authzura, metadata: :migrations)"
+    {:error, finish(opts, :refused, line, :managed_by_migrations)}
+  end
+
+  defp unmanaged(_opts), do: :ok
 
   defp baseline(%{repo: repo} = opts) do
     case guarded(fn -> Catalog.baseline(repo) end) do
@@ -194,8 +254,11 @@ defmodule Authzura.Sources.Hasura.Apply do
     end
   end
 
-  # Empty when `name` is not a source: validation then refuses the run.
-  defp unvalidated_sources(document, name) do
+  @doc false
+  # The sources other than `name` that hold tables or functions. Empty when
+  # `name` is not a source: validation then refuses the run.
+  @spec unvalidated_sources(map(), String.t()) :: [String.t()]
+  def unvalidated_sources(document, name) do
     sources = Map.get(document, "sources", [])
 
     if Enum.any?(sources, &match?(%{"name" => ^name}, &1)),
@@ -209,25 +272,43 @@ defmodule Authzura.Sources.Hasura.Apply do
 
   defp validate(document, opts) do
     check = fn ->
-      Hasura.check_document(document, data_repo: opts.data_repo, source_name: opts.source_name)
+      validate_document(document, data_repo: opts.data_repo, source_name: opts.source_name)
     end
 
     case guarded(check) do
       {:ok, %Snapshot{diagnostics: diagnostics} = snapshot} ->
-        Enum.each(diagnostics, &opts.output.(DiagnosticFormat.line(&1)))
-        opts.output.(DiagnosticFormat.summary(snapshot))
+        DiagnosticFormat.report(snapshot, opts.output)
         {:ok, diagnostics}
 
-      {:error, :source_not_found} ->
-        message = "refused: no source named #{inspect(opts.source_name)} in the metadata"
-        {:error, finish(opts, :refused, message, :source_not_found)}
+      {:error, :source_not_found, message} ->
+        {:error, finish(opts, :refused, "refused: " <> message, :source_not_found)}
+
+      {:error, kind, message} ->
+        {:error, finish(opts, :failed, "failed: " <> message, kind)}
 
       {:error, {:database, kind, line}} ->
         {:error, finish(opts, :failed, line, kind)}
+    end
+  end
+
+  @doc false
+  # Validates `document` with `Authzura.Sources.Hasura.check_document/2`
+  # (`check_opts` are its options). An error is `:source_not_found` or the
+  # bounded kind of the load error, with a message naming it.
+  @spec validate_document(map(), keyword()) ::
+          {:ok, Snapshot.t()} | {:error, :source_not_found | Store.error_kind(), String.t()}
+  def validate_document(document, check_opts) do
+    case Hasura.check_document(document, check_opts) do
+      {:ok, %Snapshot{} = snapshot} ->
+        {:ok, snapshot}
+
+      {:error, :source_not_found} ->
+        name = Keyword.get(check_opts, :source_name, Hasura.default_source())
+        {:error, :source_not_found, "no source named #{inspect(name)} in the metadata"}
 
       {:error, reason} ->
         kind = Store.error_kind(reason)
-        {:error, finish(opts, :failed, "failed: load #{inspect(kind)}", kind)}
+        {:error, kind, "load #{inspect(kind)}"}
     end
   end
 
@@ -246,17 +327,16 @@ defmodule Authzura.Sources.Hasura.Apply do
     }
 
   defp gate(diagnostics, summary, opts) do
-    denied = DiagnosticFormat.count(diagnostics, :deny)
     warned = DiagnosticFormat.count(diagnostics, :warning)
 
-    cond do
-      denied > 0 and not opts.allow_denied ->
-        {:error, refusal(diagnostics, summary, "refused: #{denied} denied", :denied, opts)}
+    case DiagnosticFormat.denied(diagnostics) do
+      {:denied, line} when not opts.allow_denied ->
+        {:error, refusal(diagnostics, summary, "refused: " <> line, :denied, opts)}
 
-      opts.strict and warned > 0 ->
+      _allowed when opts.strict and warned > 0 ->
         {:error, refusal(diagnostics, summary, "refused: #{warned} warnings", :warnings, opts)}
 
-      true ->
+      _allowed ->
         :ok
     end
   end
@@ -267,8 +347,7 @@ defmodule Authzura.Sources.Hasura.Apply do
   end
 
   defp write(document, baseline, %Result{} = result, opts) do
-    sources = for %{"name" => name} <- Map.get(document, "sources", []), do: name
-    write_opts = [dry_run: opts.dry_run, sources: sources, before_write: opts.before_write]
+    write_opts = [dry_run: opts.dry_run, before_write: opts.before_write]
 
     case guarded(fn -> Catalog.write(opts.repo, document, baseline, write_opts) end) do
       {:ok, outcome, version} ->
@@ -293,9 +372,9 @@ defmodule Authzura.Sources.Hasura.Apply do
 
   defp conclude(%Result{diagnostics: diagnostics} = result, :applied, opts) do
     suffix =
-      case DiagnosticFormat.count(diagnostics, :deny) do
-        0 -> ""
-        denied -> " with #{denied} denied"
+      case DiagnosticFormat.denied(diagnostics) do
+        :ok -> ""
+        {:denied, line} -> " with " <> line
       end
 
     announce(

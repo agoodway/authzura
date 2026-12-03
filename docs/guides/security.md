@@ -225,6 +225,28 @@ made writable is read as it allows until a check happens to sample it. The
 sticky fallback bounds the exposure to that window, and the mode is only as
 safe as the repo is dedicated.
 
+## Query logging
+
+Ecto logs each query a repo runs, at the repo's `:log` level (`:debug` by
+default), with its bound parameters, and passes the parameters to every
+handler of the repo's `[..., :query]` telemetry event. For Authzura's data
+reads those parameters are session values (`x-hasura-*` variables) and the
+literals of a caller's input filter, so a production logger at `:debug`
+writes them to the log. Authzura does not change this: the repo is yours.
+Keep the logger above `:debug` in production, or pass `repo_opts: [log:
+false]` (or a level your logger drops) to the read functions, and check what
+your telemetry handlers record. The `hdb_catalog` queries that carry the
+metadata document never log and emit no query telemetry (see
+[Writing metadata](#writing-metadata)).
+
+## Names Ecto cannot quote
+
+Ecto raises when it builds a query naming a schema, table or column that
+holds `"`. `Authzura.Validator` denies, at load time, every select
+permission on a table with such a name (reason
+`{:unquotable_identifier, name}`), and keeps a relationship to it out of
+preloads with a warning, so a read is refused before it reaches SQL.
+
 ## Writing metadata
 
 At runtime Authzura only reads `hdb_catalog`. `mix authzura.metadata.apply`
@@ -245,7 +267,20 @@ The stored metadata holds each source's connection settings. Give
 `database_url` as `from_env` rather than a literal URL, so the row carries
 no password. The writer keeps the document out of the repo's query log and
 its query telemetry, and its output names roles, tables and operations but
-never metadata values.
+never metadata values. The reader does the same for the query that returns
+the document; the version polls return only the resource version, the
+`md5` digest, the source kind and table names.
+
+The writer encodes the document once, with `Jason`, and stores those exact
+bytes (`$1::text::json`), whatever JSON library the repo's Postgrex types
+module uses. So the stored `md5(metadata::text)` is the `md5` of the bytes
+Authzura hashes (the `{:candidate, md5}` version of `check_document/2`).
+
+The reader and the writer share one rule for the catalog row:
+`hdb_metadata` holds at most one row, and its id is 1. More than one row,
+or a sole row with another id, fails the load with an
+`Authzura.Sources.Hasura.Catalog.Error` (`:multiple_rows` or
+`:unexpected_row_id`) rather than picking one.
 
 Every run prints the changed sections and tables and each widening (a new
 grant, a filter or check removed or changed, select columns added,

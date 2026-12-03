@@ -238,14 +238,19 @@ defmodule Authzura.HasuraFixture do
   defp put_inherited(metadata, nil), do: metadata
   defp put_inherited(metadata, roles), do: Map.put(metadata, "inherited_roles", json(roles))
 
-  defp json({schema, name}) when is_binary(schema) and is_binary(name),
+  @doc """
+  An entry as the builders write it: every key stringified and every
+  `{schema, name}` tuple a table object.
+  """
+  @spec json(term()) :: term()
+  def json({schema, name}) when is_binary(schema) and is_binary(name),
     do: %{"schema" => schema, "name" => name}
 
-  defp json(map) when is_map(map),
+  def json(map) when is_map(map),
     do: Map.new(map, fn {key, value} -> {key(key), json(value)} end)
 
-  defp json(list) when is_list(list), do: Enum.map(list, &json/1)
-  defp json(value), do: value
+  def json(list) when is_list(list), do: Enum.map(list, &json/1)
+  def json(value), do: value
 
   defp key(key) when is_atom(key), do: Atom.to_string(key)
   defp key(key) when is_binary(key), do: key

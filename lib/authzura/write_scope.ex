@@ -8,12 +8,7 @@ defmodule Authzura.WriteScope do
   alias Authzura.Store.Generation
   alias Ecto.{Query, Queryable}
 
-  @type t :: %{
-          target: Query.t() | nil,
-          check: Query.t() | nil,
-          columns: [String.t()],
-          presets: %{String.t() => term()}
-        }
+  @type t :: Authzura.write_scope()
 
   @doc "Compiles one write grant and its presets from a published policy generation."
   @spec build(module(), Session.t(), Permission.operation(), Generation.t()) ::

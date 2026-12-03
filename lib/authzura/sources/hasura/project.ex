@@ -161,38 +161,48 @@ defmodule Authzura.Sources.Hasura.Project do
 
   defp check_actions(doc, dir, run, skip?) do
     case defined_actions(dir, run) do
-      {:ok, nil} -> {:ok, doc}
-      {:ok, _file} when skip? -> {:ok, Map.put(doc, "__skipped_actions", true)}
-      {:ok, file} -> {:error, %Error{kind: :actions_present, file: file}}
-      {:error, %Error{}} = error -> error
+      {:ok, nil} ->
+        {:ok, doc}
+
+      {:ok, _file} when skip? ->
+        {:ok, Map.put(doc, "__skipped_actions", true)}
+
+      {:ok, {file, sections}} ->
+        {:error, %Error{kind: :actions_present, file: file, sections: sections}}
+
+      {:error, %Error{}} = error ->
+        error
     end
   end
 
-  # The first actions file that defines something, or nil.
+  # `{file, sections}` for the first actions file that defines something and
+  # the sorted names of the sections the files define, or nil.
   defp defined_actions(dir, run) do
     yaml_file = Path.join(dir, "actions.yaml")
     graphql_file = Path.join(dir, "actions.graphql")
 
-    with {:ok, yaml?, run} <- actions_yaml_defined?(yaml_file, run),
+    with {:ok, sections, run} <- actions_yaml_sections(yaml_file, run),
          {:ok, graphql?} <- graphql_defined?(graphql_file, run) do
+      all = if graphql?, do: Enum.uniq(["actions" | sections]), else: sections
+
       cond do
-        yaml? -> {:ok, yaml_file}
-        graphql? -> {:ok, graphql_file}
+        sections != [] -> {:ok, {yaml_file, Enum.sort(all)}}
+        graphql? -> {:ok, {graphql_file, all}}
         true -> {:ok, nil}
       end
     end
   end
 
-  defp actions_yaml_defined?(file, run) do
+  defp actions_yaml_sections(file, run) do
     case Include.read_yaml(file, run) do
       {:ok, %{} = content, run} ->
-        {:ok, Enum.any?(content, fn {_key, value} -> defined?(value) end), run}
+        {:ok, for({key, value} <- content, defined?(value), do: key), run}
 
       {:ok, _content, run} ->
-        {:ok, false, run}
+        {:ok, [], run}
 
       {:error, :enoent} ->
-        {:ok, false, run}
+        {:ok, [], run}
 
       {:error, %Error{}} = error ->
         error

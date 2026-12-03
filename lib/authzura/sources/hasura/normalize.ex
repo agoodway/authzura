@@ -92,10 +92,15 @@ defmodule Authzura.Sources.Hasura.Normalize do
     sources
     |> Enum.with_index()
     |> Enum.map(fn {source, i} -> Source.parse!(source, i) end)
-    |> last_wins_sorted(fn %{"name" => name} -> {name != "default", name} end)
+    |> last_wins_sorted(&source_key(&1["name"]))
   end
 
   defp sources!(_sources, path), do: invalid!(path, "expected a list")
+
+  @doc false
+  # The engine's source order key: `default` first, then by name.
+  @spec source_key(String.t()) :: {boolean(), String.t()}
+  def source_key(name), do: {name != "default", name}
 
   # `FromJSON Role` (`Hasura/Authentication/Role.hs:102-104`), names unique
   # (`parseListAsMap`, `Common.hs:323-327`), sorted by `role_name`

@@ -16,7 +16,7 @@ defmodule Authzura.ReadmeExamplesTest do
   alias Authzura.{HasuraFixture, Options}
   alias Authzura.Test.Schemas.Article
 
-  @guides ~w(configuration querying security compatibility metadata-apply)
+  @guides ~w(configuration querying security compatibility metadata-apply metadata-migrations)
   @guide_paths Enum.map(@guides, &"docs/guides/#{&1}.md")
   @configuration File.read!("docs/guides/configuration.md")
   @documents Enum.map(["README.md" | @guide_paths], &File.read!/1)
@@ -32,7 +32,7 @@ defmodule Authzura.ReadmeExamplesTest do
   ]
 
   # Blocks that configure the host application, by their first line.
-  @static ["def deps do", "children = [", "config :my_app"]
+  @static ["def deps do", "children = [", "config :my_app", "config :authzura"]
 
   @articles {"public", "articles"}
   @comments {"public", "comments"}

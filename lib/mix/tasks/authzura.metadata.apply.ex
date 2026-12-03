@@ -5,12 +5,16 @@ defmodule Mix.Tasks.Authzura.Metadata.Apply do
   Writes a Hasura v2 metadata directory into `hdb_catalog.hdb_metadata`
   without a Hasura server.
 
-      mix authzura.metadata.apply --repo MyApp.Repo --dir hasura/metadata [--metadata-repo R] [--source default] [--dry-run] [--strict] [--skip-actions] [--allow-denied] [--allow-unvalidated-sources]
+      mix authzura.metadata.apply --repo MyApp.Repo --dir hasura/metadata [--metadata-repo R] [--source NAME] [--dry-run] [--strict] [--skip-actions] [--allow-denied] [--allow-unvalidated-sources]
 
   The task starts the repo (and the metadata repo, when given) and runs
   `Authzura.Sources.Hasura.Apply.run/2`, which reads the directory, validates
   it against the data repo, and stores it. It needs `{:yaml_elixir, "~> 2.12"}`
   in the host project's deps.
+
+  It refuses when `config :authzura, metadata: :migrations` is set, before
+  reading the directory: migration-made metadata is never overwritten from
+  YAML.
 
   The last line printed states the outcome (see
   `Authzura.Sources.Hasura.Apply`); a `refused:` or `failed:` line goes to
@@ -23,7 +27,8 @@ defmodule Mix.Tasks.Authzura.Metadata.Apply do
     * `--dir` (required) - the Hasura metadata directory
     * `--metadata-repo` - the repo holding `hdb_catalog.hdb_metadata`
       (default: `--repo`)
-    * `--source` - the Hasura source name (default `default`)
+    * `--source` - the Hasura source name (default: the configured
+      `config :authzura, metadata_source:`, else `default`)
     * `--dry-run` - print what would change and write nothing (it compares
       the directory with the stored row, takes no lock and creates no
       catalog)
@@ -38,7 +43,7 @@ defmodule Mix.Tasks.Authzura.Metadata.Apply do
   use Mix.Task
 
   alias Authzura.MixTask
-  alias Authzura.Sources.Hasura.Apply
+  alias Authzura.Sources.Hasura.{Apply, MigrationRunner}
   alias Authzura.Sources.Hasura.Apply.Result
 
   @switches [
@@ -52,28 +57,25 @@ defmodule Mix.Tasks.Authzura.Metadata.Apply do
     allow_denied: :boolean,
     allow_unvalidated_sources: :boolean
   ]
-  @usage "usage: mix authzura.metadata.apply --repo MyApp.Repo --dir DIR [--metadata-repo R] [--source default] [--dry-run] [--strict] [--skip-actions] [--allow-denied] [--allow-unvalidated-sources]"
+  @usage "usage: mix authzura.metadata.apply --repo MyApp.Repo --dir DIR [--metadata-repo R] [--source NAME] [--dry-run] [--strict] [--skip-actions] [--allow-denied] [--allow-unvalidated-sources]"
 
   @doc "Applies the directory; see the moduledoc."
   @impl Mix.Task
   @spec run([String.t()]) :: :ok
   def run(args) do
-    opts = parse(args)
-    dir = Keyword.get(opts, :dir) || Mix.raise("--dir is required. #{@usage}")
+    {opts, %{}} = MixTask.parse!(args, @switches, [], @usage, [:dir])
 
-    # Compiles and configures the host app, so its repo modules can be found.
-    Mix.Task.run("app.config")
+    {repo, metadata_repo} =
+      MixTask.boot!(Keyword.get(opts, :repo), Keyword.get(opts, :metadata_repo), @usage)
 
-    repo = opts |> Keyword.get(:repo) |> MixTask.repo!(@usage)
-    metadata_repo = opts |> Keyword.get(:metadata_repo) |> MixTask.metadata_repo(repo, @usage)
-    MixTask.start([repo, metadata_repo])
-
-    dir
+    opts
+    |> Keyword.fetch!(:dir)
     |> Apply.run(
       [
         repo: metadata_repo,
         data_repo: repo,
-        source_name: Keyword.get(opts, :source, "default")
+        source_name: Keyword.get_lazy(opts, :source, &MigrationRunner.source_name/0),
+        metadata: Application.get_env(:authzura, :metadata)
       ] ++
         Keyword.take(opts, [
           :dry_run,
@@ -82,21 +84,9 @@ defmodule Mix.Tasks.Authzura.Metadata.Apply do
           :allow_denied,
           :allow_unvalidated_sources
         ]) ++
-        [output: &print/1]
+        [output: &MixTask.print/1]
     )
     |> finish()
-  end
-
-  # Refusal and failure lines go to stderr; every other line to stdout.
-  defp print("refused: " <> _rest = line), do: Mix.shell().error(line)
-  defp print("failed: " <> _rest = line), do: Mix.shell().error(line)
-  defp print(line), do: Mix.shell().info(line)
-
-  defp parse(args) do
-    case OptionParser.parse(args, strict: @switches) do
-      {opts, [], []} -> opts
-      _invalid -> Mix.raise("invalid arguments. #{@usage}")
-    end
   end
 
   defp finish(%Result{} = result) do

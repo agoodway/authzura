@@ -1,24 +1,35 @@
 defmodule Authzura.MixTask do
   @moduledoc false
-  # Repo resolution and startup shared by the `authzura.*` mix tasks.
+  # Repo resolution, startup and argument parsing shared by the `authzura.*`
+  # mix tasks.
 
   alias Authzura.Store
 
   @hint "Check the repo's connection settings and that hdb_catalog exists."
 
-  @doc "Resolves a repo module name given on the command line, raising when it is missing."
-  @spec repo!(String.t() | nil, String.t()) :: module()
-  def repo!(nil, usage), do: Mix.raise("--repo is required. #{usage}")
-  def repo!(name, _usage), do: [name] |> Module.concat() |> loaded!()
+  # A repo module named on the command line, raising when it is missing.
+  defp repo!(nil, usage), do: Mix.raise("--repo is required. #{usage}")
+  defp repo!(name, _usage), do: [name] |> Module.concat() |> loaded!()
 
-  @doc "Resolves `--metadata-repo`, defaulting to the data repo."
-  @spec metadata_repo(String.t() | nil, module(), String.t()) :: module()
-  def metadata_repo(nil, repo, _usage), do: repo
-  def metadata_repo(name, _repo, usage), do: repo!(name, usage)
+  # `--metadata-repo`, defaulting to the data repo.
+  defp metadata_repo(nil, repo, _usage), do: repo
+  defp metadata_repo(name, _repo, usage), do: repo!(name, usage)
 
-  @doc "Starts the database applications and each distinct repo."
-  @spec start([module()]) :: :ok
-  def start(repos) do
+  @doc """
+  Configures the host app, so its repo modules can be found, then resolves
+  and starts the data repo named `name` and the metadata repo named
+  `metadata_name` (default: the data repo).
+  """
+  @spec boot!(String.t() | nil, String.t() | nil, String.t()) :: {module(), module()}
+  def boot!(name, metadata_name, usage) do
+    Mix.Task.run("app.config")
+    repo = repo!(name, usage)
+    metadata_repo = metadata_repo(metadata_name, repo, usage)
+    start([repo, metadata_repo])
+    {repo, metadata_repo}
+  end
+
+  defp start(repos) do
     {:ok, _apps} = Application.ensure_all_started([:ecto_sql, :postgrex])
     repos |> Enum.uniq() |> Enum.each(&start_repo/1)
   end
@@ -27,9 +38,78 @@ defmodule Authzura.MixTask do
   @spec kind(term()) :: String.t()
   def kind(reason), do: reason |> Store.error_kind() |> inspect()
 
+  @doc "Prints a task line: `refused:` and `failed:` lines to stderr, every other line to stdout."
+  @spec print(String.t()) :: :ok
+  def print("refused: " <> _rest = line), do: Mix.shell().error(line)
+  def print("failed: " <> _rest = line), do: Mix.shell().error(line)
+  def print(line), do: Mix.shell().info(line)
+
   @doc "The hint printed after a load failure."
   @spec hint() :: String.t()
   def hint, do: @hint
+
+  @doc "Raises the error a migration generator gives when Igniter is not a dependency."
+  @spec igniter_missing!(String.t()) :: no_return()
+  def igniter_missing!(task) do
+    Mix.raise(
+      "#{task} requires the optional :igniter dependency; add {:igniter, \"~> 0.8\"} to your deps. " <>
+        "If Igniter was added after Authzura was compiled, run " <>
+        "mix deps.clean authzura --build && mix deps.compile authzura"
+    )
+  end
+
+  @doc """
+  Parses `argv` strictly: `switches` and exactly the `positional` arguments,
+  in order. A missing positional argument or `required` switch, or anything
+  else, raises a usage error. Returns the options and the positional values
+  by name.
+  """
+  @spec parse!([String.t()], keyword(), [atom()], String.t(), [atom()]) ::
+          {keyword(), %{atom() => String.t()}}
+  def parse!(argv, switches, positional, usage, required \\ []) do
+    case OptionParser.parse(argv, strict: switches) do
+      {options, values, []} when length(values) == length(positional) ->
+        required!(options, required, usage)
+        {options, positional |> Enum.zip(values) |> Map.new()}
+
+      {_options, values, []} when length(values) < length(positional) ->
+        missing = positional |> Enum.drop(length(values)) |> Enum.map_join(" ", &upcase/1)
+        Mix.raise("#{missing} is required. #{usage}")
+
+      _invalid ->
+        Mix.raise("invalid arguments. #{usage}")
+    end
+  end
+
+  @doc "The command-line spelling of the switch `name`: `:metadata_repo` is `--metadata-repo`."
+  @spec flag(atom()) :: String.t()
+  def flag(name), do: "--" <> String.replace(Atom.to_string(name), "_", "-")
+
+  defp required!(options, required, usage) do
+    case Enum.reject(required, &Keyword.has_key?(options, &1)) do
+      [] -> :ok
+      [name | _rest] -> Mix.raise("#{flag(name)} is required. #{usage}")
+    end
+  end
+
+  defp upcase(name), do: name |> Atom.to_string() |> String.upcase()
+
+  if Code.ensure_loaded?(Igniter.Mix.Task) do
+    alias Igniter.Mix.Task.{Args, Info}
+
+    @doc """
+    Parses an Igniter task's `argv` with `parse!/5`: the switches, positional
+    arguments and required switches of the task's `info/2`, plus Igniter's
+    global options (`--yes`, `--dry-run`, ...).
+    """
+    @spec args!(module(), [String.t()], String.t()) :: Args.t()
+    def args!(task, argv, usage) do
+      %Info{schema: schema, positional: positional, required: required} = task.info(argv, nil)
+      switches = Keyword.merge(schema, Info.global_options()[:switches])
+      {options, values} = parse!(argv, switches, positional, usage, required)
+      %Args{argv: argv, argv_flags: argv, positional: values, options: options}
+    end
+  end
 
   defp loaded!(repo) do
     case Code.ensure_loaded(repo) do

@@ -139,6 +139,17 @@ defmodule Authzura.Sources.Hasura.CatalogTest do
     assert {:ok, _} = Ecto.UUID.cast(instance_id)
   end
 
+  test "the notification's sources default to the document's source names" do
+    drop_catalog!()
+    {:ok, base} = Catalog.baseline(Repo)
+    assert {:ok, :applied, 1} = Catalog.write(Repo, @doc_b, base)
+
+    assert [[%{"sources" => ["other"]}]] =
+             sql!(
+               "SELECT notification::jsonb FROM hdb_catalog.hdb_schema_notifications WHERE id = 1"
+             )
+  end
+
   test "no notification table: write still succeeds" do
     {:ok, base} = Catalog.baseline(Repo)
 
@@ -167,6 +178,8 @@ defmodule Authzura.Sources.Hasura.CatalogConflictTest do
   use Authzura.CommittedCase
 
   alias Authzura.HasuraFixture
+  alias Authzura.Model.Snapshot
+  alias Authzura.Sources.Hasura
   alias Authzura.Sources.Hasura.Catalog
   alias Authzura.Sources.Hasura.Catalog.Error
   alias Authzura.Test.ReadOnlyRepo
@@ -271,6 +284,58 @@ defmodule Authzura.Sources.Hasura.CatalogConflictTest do
                Repo,
                "SELECT metadata::jsonb, resource_version FROM hdb_catalog.hdb_metadata"
              )
+  end
+
+  test "an enclosing transaction keeps its own lock_timeout after the write" do
+    HasuraFixture.put_metadata!(Repo, @doc_a, 1)
+    {:ok, base} = Catalog.baseline(Repo)
+
+    Repo.transaction(fn ->
+      Repo.query!("SET LOCAL lock_timeout = '1234ms'")
+      assert {:ok, :applied, 2} = Catalog.write(Repo, @doc_b, base, lock_timeout: "100ms")
+      assert %{rows: [["1234ms"]]} = Repo.query!("SHOW lock_timeout")
+    end)
+  end
+
+  test "stores the bytes Authzura hashes, whatever JSON library the connection uses" do
+    # Over 32 keys, so `Jason` and `JSON` order the map's keys differently.
+    configuration =
+      Map.new(1..40, &{"key_#{&1}", &1})
+      |> Map.put("connection_info", %{"database_url" => %{"from_env" => "PG_URL"}})
+
+    document = put_in(@doc_a, ["sources", Access.at(0), "configuration"], configuration)
+    assert Jason.encode!(configuration) != JSON.encode!(configuration)
+
+    {:ok, pid} =
+      Repo.start_link(
+        name: nil,
+        types: Authzura.Test.JSONTypes,
+        pool: DBConnection.ConnectionPool,
+        pool_size: 1
+      )
+
+    previous = Repo.put_dynamic_repo(pid)
+
+    try do
+      Repo.transaction(fn ->
+        {:ok, base} = Catalog.baseline(Repo)
+        assert {:ok, :applied, 1} = Catalog.write(Repo, document, base)
+
+        assert {:ok, %Snapshot{version: {:candidate, digest}}} =
+                 Hasura.check_document(document, data_repo: Repo, transaction: :current)
+
+        assert [[^digest]] =
+                 HasuraFixture.rows!(
+                   Repo,
+                   "SELECT md5(metadata::text) FROM hdb_catalog.hdb_metadata"
+                 )
+
+        Repo.rollback(:checked)
+      end)
+    after
+      Repo.put_dynamic_repo(previous)
+      Supervisor.stop(pid)
+    end
   end
 
   test "a bootstrap failure other than a conflict raises" do

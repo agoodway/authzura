@@ -44,6 +44,30 @@ defmodule Authzura.Util do
   end
 
   @doc """
+  Folds `fun` over `enumerable` from `acc`, where `fun` returns `{:ok, acc}`
+  or an error. Returns `{:ok, acc}` after the last item, or the first error,
+  without calling `fun` on the rest.
+
+      iex> Authzura.Util.reduce_ok([1, 2], 0, &{:ok, &1 + &2})
+      {:ok, 3}
+      iex> Authzura.Util.reduce_ok([1, :x, :y], 0, fn
+      ...>   n, acc when is_integer(n) -> {:ok, acc + n}
+      ...>   other, _acc -> {:error, other}
+      ...> end)
+      {:error, :x}
+  """
+  @spec reduce_ok(Enumerable.t(), acc, (term(), acc -> {:ok, acc} | error)) :: {:ok, acc} | error
+        when acc: term(), error: term()
+  def reduce_ok(enumerable, acc, fun) when is_function(fun, 2) do
+    Enum.reduce_while(enumerable, {:ok, acc}, fn item, {:ok, acc} ->
+      case fun.(item, acc) do
+        {:ok, acc} -> {:cont, {:ok, acc}}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  @doc """
   Reads a sort direction given as an atom or the same name as a string,
   without creating atoms.
 
@@ -91,6 +115,18 @@ defmodule Authzura.Util do
   @spec first_error(Enumerable.t(), (term() -> :ok | error)) :: :ok | error when error: term()
   def first_error(items, check) when is_function(check, 1),
     do: Enum.find_value(items, :ok, &failure(check.(&1)))
+
+  @doc """
+  Whether Ecto can quote `name` as an identifier: it refuses one holding
+  `"`, raising when the query is built.
+
+      iex> Authzura.Util.quotable?("articles")
+      true
+      iex> Authzura.Util.quotable?(~s(odd"name))
+      false
+  """
+  @spec quotable?(String.t()) :: boolean()
+  def quotable?(name) when is_binary(name), do: not String.contains?(name, ~s("))
 
   defp failure(:ok), do: nil
   defp failure(error), do: error

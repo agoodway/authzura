@@ -43,6 +43,7 @@ defmodule Authzura.Adapters.Postgres.Introspection do
 
   alias Authzura.Adapter
   alias Authzura.Model.{Column, Table}
+  alias Authzura.Util
   alias Ecto.UUID
   alias Postgrex.TypeInfo
 
@@ -375,15 +376,15 @@ defmodule Authzura.Adapters.Postgres.Introspection do
   # a schema, when Ecto can quote it. A `citext` type outside the
   # extension's schema has none.
   defp type_schema(:enum, schema, typname, _citext_schema),
-    do: (schema <> typname) |> String.contains?(~s(")) |> unquoted_schema(schema)
+    do: quotable_schema(Util.quotable?(schema) and Util.quotable?(typname), schema)
 
   defp type_schema(:citext, schema, _typname, schema),
-    do: schema |> String.contains?(~s(")) |> unquoted_schema(schema)
+    do: quotable_schema(Util.quotable?(schema), schema)
 
   defp type_schema(_base_kind, _schema, _typname, _citext_schema), do: nil
 
-  defp unquoted_schema(true = _quote?, _schema), do: nil
-  defp unquoted_schema(false, schema), do: schema
+  defp quotable_schema(true, schema), do: schema
+  defp quotable_schema(false, _schema), do: nil
 
   defp table_kind(relkind) when relkind in ["v", "m"], do: :view
   defp table_kind(_relkind), do: :table

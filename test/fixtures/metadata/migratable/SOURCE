@@ -1,0 +1,19 @@
+Derived from cli/internal/metadataobject/sources/testdata/build_test/t1
+(hasura/graphql-engine v2.50.1, Apache-2.0).
+
+- Keeps only source s1, renamed to "default", with its tables (t1, t2) and
+  functions (get_t1, get_t2) and the tag-form `!include` layout.
+- Removes logical_models, native_queries, stored_procedures, query_tags and
+  health_check, which Authzura does not write.
+- Adds permissions, a relationship, a computed field and a function
+  permission on t1, and empty top-level section files, so
+  the normalized output exercises each supported rule.
+- Adds select permissions on t2 holding every query root field and every
+  subscription root field, and a two-member connection_set, so the parity
+  suite checks the engine's order for each of these sets.
+
+want.json is the hand-written document Normalize.document/2 produces.
+
+This copy of ../supported has no inherited_roles.yaml, which a baseline
+migration cannot express (the original stays as the converter's refusal
+case). want.json omits inherited_roles to match.

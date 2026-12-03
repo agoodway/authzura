@@ -51,6 +51,27 @@ defmodule Authzura.DiagnosticFormat do
       "#{map_size(functions)} functions, #{denied} denied, #{count(diagnostics, :warning)} warnings"
   end
 
+  @doc "Passes each diagnostic's line, then the counts line, to `output`."
+  @spec report(Snapshot.t(), (String.t() -> any())) :: :ok
+  def report(%Snapshot{diagnostics: diagnostics} = snapshot, output)
+      when is_function(output, 1) do
+    Enum.each(diagnostics, &output.(line(&1)))
+    output.(summary(snapshot))
+    :ok
+  end
+
+  @doc """
+  `:ok` when no diagnostic denies, else `{:denied, line}` with the
+  `N denied` line every deny gate states.
+  """
+  @spec denied([Diagnostic.t()]) :: :ok | {:denied, String.t()}
+  def denied(diagnostics) do
+    case count(diagnostics, :deny) do
+      0 -> :ok
+      denied -> {:denied, "#{denied} denied"}
+    end
+  end
+
   @doc "The number of `diagnostics` at `severity`."
   @spec count([Diagnostic.t()], :deny | :warning) :: non_neg_integer()
   def count(diagnostics, severity),

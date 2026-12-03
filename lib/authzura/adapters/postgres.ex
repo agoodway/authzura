@@ -22,8 +22,10 @@ defmodule Authzura.Adapters.Postgres do
     * bpchar `fragment("?::bpchar", ^v)` for comparisons, so `=`, `<` and
       `_in` (which infers `bpchar[]`) all use the column's padding rules;
       pattern operators bind it as text
-    * citext `fragment("?::citext", ^v)`, so comparisons stay
-      case-insensitive
+    * citext `fragment("?::?.citext", ^v, identifier(^schema))`, cast to the
+      extension's own type (`Column.type_schema`), so comparisons stay
+      case-insensitive and the cast never resolves through `search_path`; a
+      `citext` column with no such schema casts with `?::citext`
     * uuid `type(^v, Ecto.UUID)`
     * timestamptz `fragment("?::timestamptz", ^v)` (`type(^v, :utc_datetime_usec)`
       would bind a zone-less `timestamp`), timestamp `fragment("?::timestamp", ^v)`
@@ -441,6 +443,11 @@ defmodule Authzura.Adapters.Postgres do
     do: {:cast, "bpchar"}
 
   defp operand_binding(%Column{base_kind: :text}, _use), do: {:type, :string}
+
+  defp operand_binding(%Column{base_kind: :citext, type_schema: schema}, _use)
+       when is_binary(schema),
+       do: {:cast, {schema, "citext"}}
+
   defp operand_binding(%Column{base_kind: :citext}, _use), do: {:cast, "citext"}
   defp operand_binding(%Column{base_kind: :uuid}, _use), do: {:type, UUID}
   defp operand_binding(%Column{base_kind: :timestamptz}, _use), do: {:cast, "timestamptz"}
@@ -458,7 +465,10 @@ defmodule Authzura.Adapters.Postgres do
   defp bind(value, {:type, type}), do: dynamic(type(^value, ^type))
   defp bind(value, :raw), do: dynamic(^value)
 
-  defp bind(value, {:enum, schema, type}),
+  defp bind(value, {:enum, schema, type}), do: bind(value, {:cast, {schema, type}})
+
+  # A cast to a type named by its schema, quoted from introspected metadata.
+  defp bind(value, {:cast, {schema, type}}),
     do: dynamic(fragment("?::?.?", ^value, identifier(^schema), identifier(^type)))
 
   for sql <- ~w(real bpchar citext timestamptz timestamp jsonb) do

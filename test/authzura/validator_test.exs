@@ -268,6 +268,81 @@ defmodule Authzura.ValidatorTest do
              permissions[{"user", {"public", "gone"}, :select}]
   end
 
+  describe "names Ecto cannot quote" do
+    @quoted {"public", ~s(quo"ted)}
+
+    # `snapshot/1` plus a table named with a `"`, which `things` relates to.
+    defp quoted_snapshot(permissions) do
+      quoted = %Table{
+        schema: "public",
+        name: ~s(quo"ted),
+        primary_key: ["id"],
+        columns: %{"id" => column("id", "int8", :bigint)}
+      }
+
+      permissions
+      |> snapshot()
+      |> put_in([Access.key!(:tables), @quoted], quoted)
+      |> put_in(
+        [Access.key!(:tables), @things, Access.key!(:relationships), "quoted"],
+        %Relationship{
+          name: "quoted",
+          kind: :object,
+          target: @quoted,
+          mapping: [{"id", "id"}]
+        }
+      )
+    end
+
+    test "a select permission on a table or column named with a quote is denied" do
+      odd_column =
+        put_in(snapshot([]).tables[@things].columns[~s(o"dd)], column(~s(o"dd), "int8", :bigint))
+
+      on_table = %{select({:and, []}) | table: @quoted}
+
+      %Snapshot{permissions: permissions} =
+        [on_table] |> quoted_snapshot() |> Validator.validate(Postgres)
+
+      assert %Permission{
+               status:
+                 {:denied,
+                  [
+                    %Diagnostic{
+                      severity: :deny,
+                      path: [],
+                      reason: {:unquotable_identifier, ~s(quo"ted)}
+                    }
+                  ]}
+             } = permissions[{"user", @quoted, :select}]
+
+      %Snapshot{permissions: permissions} =
+        Validator.validate(
+          %{odd_column | permissions: %{{"user", @things, :select} => select({:and, []})}},
+          Postgres
+        )
+
+      assert %Permission{
+               status: {:denied, [%Diagnostic{reason: {:unquotable_identifier, ~s(o"dd)}}]}
+             } =
+               permissions[{"user", @things, :select}]
+    end
+
+    test "a relationship to such a table is not preloadable, and a filter through it denies" do
+      %Snapshot{tables: tables, permissions: permissions, diagnostics: diagnostics} =
+        [select({:relationship, "quoted", {:and, []}})]
+        |> quoted_snapshot()
+        |> Validator.validate(Postgres)
+
+      assert %Relationship{preloadable?: false} = tables[@things].relationships["quoted"]
+
+      assert %Diagnostic{severity: :warning, reason: {:unquotable_identifier, ~s(quo"ted)}} =
+               Enum.find(diagnostics, &(&1.path == ["quoted"]))
+
+      assert %Permission{status: {:denied, [%Diagnostic{reason: {:unknown_table, @quoted}}]}} =
+               permissions[{"user", @things, :select}]
+    end
+  end
+
   test "denied and non-select permissions are left alone" do
     denied = %{select({:compare, "nope", :eq, {:literal, 1}}) | status: {:denied, []}}
     write = %{select({:compare, "nope", :eq, {:literal, 1}}) | role: "w", operation: :update}

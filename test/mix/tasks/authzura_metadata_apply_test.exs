@@ -1,9 +1,7 @@
 defmodule Mix.Tasks.Authzura.Metadata.ApplyTest do
   use Authzura.CommittedCase
 
-  import ExUnit.CaptureIO
-
-  alias Authzura.HasuraFixture
+  alias Authzura.{HasuraFixture, MixTaskHelpers}
   alias Mix.Tasks.Authzura.Metadata.Apply
 
   @moduletag :tmp_dir
@@ -17,35 +15,12 @@ defmodule Mix.Tasks.Authzura.Metadata.ApplyTest do
     on_exit(fn -> HasuraFixture.reset_catalog!(Repo) end)
   end
 
-  # The task's outcome (`:ok` or its exit value), what it printed to stdout,
-  # and what it printed to stderr.
-  defp run_split(args) do
-    parent = self()
-
-    errors =
-      capture_io(:stderr, fn ->
-        output =
-          capture_io(fn -> send(parent, {:outcome, exit_of(fn -> Apply.run(args) end)}) end)
-
-        send(parent, {:output, output})
-      end)
-
-    assert_received {:outcome, outcome}
-    assert_received {:output, output}
-    {outcome, output, errors}
-  end
+  defp run_split(args), do: MixTaskHelpers.run_split(Apply, args)
 
   # The task's outcome and everything it printed.
   defp run(args) do
     {outcome, output, errors} = run_split(args)
     {outcome, output <> errors}
-  end
-
-  defp exit_of(fun) do
-    fun.()
-    :ok
-  catch
-    :exit, reason -> reason
   end
 
   defp last_line(output),
@@ -108,6 +83,14 @@ defmodule Mix.Tasks.Authzura.Metadata.ApplyTest do
     assert {{:shutdown, 1}, output, errors} = run_split(@args ++ ["--source", "other"])
     assert last_line(errors) == ~s(refused: no source named "other" in the metadata)
     refute output =~ "refused: "
+  end
+
+  test "with no --source, validates the configured metadata_source" do
+    Application.put_env(:authzura, :metadata_source, "other")
+    on_exit(fn -> Application.delete_env(:authzura, :metadata_source) end)
+
+    assert {{:shutdown, 1}, _output, errors} = run_split(@args)
+    assert last_line(errors) == ~s(refused: no source named "other" in the metadata)
   end
 
   test "a failed run exits 1 with the failure on stderr only" do

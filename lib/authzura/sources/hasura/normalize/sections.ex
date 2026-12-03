@@ -115,6 +115,12 @@ defmodule Authzura.Sources.Hasura.Normalize.Sections do
 
   def object_label(_entry, _key, index), do: to_string(index)
 
+  @doc false
+  # A section the engine stores as empty: `nil`, `[]`, or a map whose values
+  # are all `nil`.
+  @spec empty?(term()) :: boolean()
+  def empty?(value), do: empty?(value, %{})
+
   defp empty?(nil, _defaults), do: true
   defp empty?([], _defaults), do: true
 

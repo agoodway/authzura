@@ -7,7 +7,7 @@ defmodule Authzura.Sources.Hasura.ApplyTest do
   alias Authzura.{HasuraFixture, TelemetryHelper}
   alias Authzura.Sources.Hasura.Apply
   alias Authzura.Sources.Hasura.Apply.Result
-  alias Authzura.Sources.Hasura.Catalog.Error
+  alias Authzura.Sources.Hasura.Catalog.{Baseline, Error}
   alias Authzura.Sources.Hasura.Normalize
   alias Authzura.Sources.Hasura.Project
   alias Authzura.Test.LogRepo
@@ -89,6 +89,59 @@ defmodule Authzura.Sources.Hasura.ApplyTest do
       {:out, line} -> lines([line | acc])
     after
       0 -> Enum.reverse(acc)
+    end
+  end
+
+  describe "the metadata switch" do
+    test "run/2 refuses before reading the directory and writes nothing", %{dir: dir} do
+      HasuraFixture.put_metadata!(Repo, HasuraFixture.metadata([]), 7)
+      stored = HasuraFixture.stored!(Repo)
+
+      # A read of this directory would fail with a project error.
+      File.mkdir_p!(dir)
+      File.write!(Path.join(dir, "version.yaml"), "version: [unclosed")
+
+      assert %Result{status: :refused, error: :managed_by_migrations} =
+               result = apply!(dir, metadata: :migrations)
+
+      assert Result.exit_code(result) == 1
+      assert stored == HasuraFixture.stored!(Repo)
+
+      assert lines() == [
+               "refused: metadata is managed by migrations (config :authzura, metadata: :migrations)"
+             ]
+    end
+
+    test "prepare/2 refuses too" do
+      parent = self()
+
+      assert {:error, :reported} =
+               Apply.prepare(%{"version" => 3, "sources" => []},
+                 repo: Repo,
+                 data_repo: Repo,
+                 metadata: :migrations,
+                 output: fn line -> send(parent, {:out, line}) end
+               )
+
+      assert lines() == [
+               "refused: metadata is managed by migrations (config :authzura, metadata: :migrations)"
+             ]
+    end
+
+    test "prepare/2 returns the stored baseline, the normalized document and diagnostics" do
+      assert {:ok, %{baseline: %Baseline{}, document: %{"sources" => [_]}, diagnostics: []}} =
+               Apply.prepare(HasuraFixture.metadata([]),
+                 repo: Repo,
+                 data_repo: Repo,
+                 metadata: :directory,
+                 output: fn _line -> :ok end
+               )
+    end
+
+    test "any other setting leaves the directory path alone", %{dir: dir} do
+      project!(dir, tables())
+
+      assert %Result{status: :applied} = apply!(dir, metadata: :directory)
     end
   end
 

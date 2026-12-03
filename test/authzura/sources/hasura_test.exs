@@ -5,7 +5,7 @@ defmodule Authzura.Sources.HasuraTest do
   alias Authzura.{HasuraFixture, TelemetryHelper}
   alias Authzura.Model.{Diagnostic, Snapshot}
   alias Authzura.Sources.Hasura
-  alias Authzura.Sources.Hasura.Metadata
+  alias Authzura.Sources.Hasura.{Catalog, Metadata}
 
   @articles %{
     table: {"public", "articles"},
@@ -205,6 +205,61 @@ defmodule Authzura.Sources.HasuraTest do
     end
   end
 
+  describe "check_document/2 with transaction: :current" do
+    defp new_table_document do
+      HasuraFixture.metadata([
+        %{
+          table: {"public", "txn_things"},
+          select_permissions: [%{role: "user", permission: %{columns: "*", filter: %{}}}]
+        }
+      ])
+    end
+
+    defp txn_status(snapshot),
+      do: snapshot.permissions[{"user", {"public", "txn_things"}, :select}].status
+
+    test "sees a table created earlier in the caller's transaction" do
+      json = new_table_document()
+
+      assert {:error, :done} =
+               Repo.transaction(fn ->
+                 Repo.query!("CREATE TABLE public.txn_things (id integer PRIMARY KEY)")
+
+                 assert {:ok, snapshot} =
+                          Hasura.check_document(json, data_repo: Repo, transaction: :current)
+
+                 assert txn_status(snapshot) == :ok
+
+                 # A separate process has its own connection and cannot see the table.
+                 assert {:ok, other_snapshot} =
+                          Task.await(
+                            Task.async(fn -> Hasura.check_document(json, data_repo: Repo) end)
+                          )
+
+                 assert {:denied, _diagnostics} = txn_status(other_snapshot)
+
+                 Repo.rollback(:done)
+               end)
+    end
+
+    test "the default checks on its own snapshot and denies a table it cannot see" do
+      assert {:ok, snapshot} = Hasura.check_document(new_table_document(), data_repo: Repo)
+      assert {:denied, _diagnostics} = txn_status(snapshot)
+    end
+
+    test "raises on an unknown :transaction value" do
+      assert_raise ArgumentError, ~r/:own or :current/, fn ->
+        Hasura.check_document(new_table_document(), data_repo: Repo, transaction: :bogus)
+      end
+    end
+
+    test "raises outside a transaction" do
+      assert_raise ArgumentError, fn ->
+        Hasura.check_document(new_table_document(), data_repo: Repo, transaction: :current)
+      end
+    end
+  end
+
   test "a missing hdb_catalog is an error" do
     put([@articles])
     Repo.query!("ALTER SCHEMA hdb_catalog RENAME TO hdb_catalog_hidden")
@@ -217,6 +272,36 @@ defmodule Authzura.Sources.HasuraTest do
   test "an empty catalog is an error" do
     Repo.query!("DELETE FROM hdb_catalog.hdb_metadata")
     assert {:error, :no_metadata} = Hasura.load(repo: Repo)
+  end
+
+  test "the catalog row rule is the writer's: one row, with id 1" do
+    put([@articles], 3)
+
+    Repo.query!(
+      "INSERT INTO hdb_catalog.hdb_metadata (id, metadata, resource_version) VALUES (2, '{}', 9)"
+    )
+
+    assert {:error, %Catalog.Error{kind: :multiple_rows, actual: 2}} = Hasura.load(repo: Repo)
+    assert {:error, %Catalog.Error{kind: :multiple_rows}} = Hasura.version(repo: Repo)
+
+    Repo.query!("DELETE FROM hdb_catalog.hdb_metadata WHERE id = 1")
+
+    assert {:error, %Catalog.Error{kind: :unexpected_row_id, actual: 2}} =
+             Hasura.load(repo: Repo)
+
+    assert {:error, %Catalog.Error{kind: :unexpected_row_id}} = Hasura.version(repo: Repo)
+  end
+
+  test "the metadata read is neither logged nor in the repo's query telemetry" do
+    secret = "postgres://user:sentinel-secret@db.example/app"
+    put_source([@articles], "configuration", %{"connection_info" => %{"database_url" => secret}})
+    TelemetryHelper.forward!("quiet-metadata-read", [[:authzura, :test, :repo, :query]])
+
+    assert {:ok, %Snapshot{}} = Hasura.load(repo: Repo)
+
+    events = TelemetryHelper.drain()
+    assert events != []
+    refute inspect(events, limit: :infinity, printable_limit: :infinity) =~ "sentinel-secret"
   end
 
   test "an unknown source is an error" do

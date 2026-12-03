@@ -164,6 +164,33 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
       assert {:error, %Error{kind: :actions_present, file: ^file}} = Project.read(dir)
     end
 
+    test "the error names each defined section", %{tmp_dir: dir} do
+      write!(dir, "actions.yaml", "actions:\n  - name: a\ncustom_types:\n  enums: []\n")
+      assert {:error, %Error{kind: :actions_present, sections: ["actions"]}} = Project.read(dir)
+
+      write!(dir, "actions.yaml", "actions: []\ncustom_types:\n  enums:\n    - name: C\n")
+
+      assert {:error, %Error{kind: :actions_present, sections: ["custom_types"]} = error} =
+               Project.read(dir)
+
+      refute Exception.message(error) =~ "name: C"
+      assert Exception.message(error) =~ "custom_types"
+
+      write!(
+        dir,
+        "actions.yaml",
+        "actions:\n  - name: a\ncustom_types:\n  enums:\n    - name: C\n"
+      )
+
+      assert {:error, %Error{kind: :actions_present, sections: ["actions", "custom_types"]}} =
+               Project.read(dir)
+    end
+
+    test "an actions graphql file is the actions section", %{tmp_dir: dir} do
+      write!(dir, "actions.graphql", "type Query { a: Int }\n")
+      assert {:error, %Error{kind: :actions_present, sections: ["actions"]}} = Project.read(dir)
+    end
+
     test "skip_actions marks the document", %{tmp_dir: dir} do
       write!(dir, "actions.yaml", "actions:\n  - name: a\ncustom_types: {}\n")
       write!(dir, "version.yaml", "version: 3\n")

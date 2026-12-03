@@ -16,7 +16,9 @@ defmodule Authzura.Sources.Hasura.Project.Error do
       too large once its aliases and includes are expanded
     * `:empty_allowlist` - `allow_list.yaml` has no content
     * `:actions_present` - the directory defines actions and `skip_actions`
-      was not given
+      was not given; `:file` is the first file that defines something and
+      `:sections` the sorted names of the defined sections, for example
+      `["actions", "custom_types"]`
     * `:yaml_unavailable` - the optional `yaml_elixir` dependency is missing,
       or its yamerl is not a supported version; `:file` is `nil`
 
@@ -33,9 +35,14 @@ defmodule Authzura.Sources.Hasura.Project.Error do
           | :actions_present
           | :yaml_unavailable
 
-  @type t :: %__MODULE__{kind: kind(), file: Path.t() | nil, detail: String.t() | nil}
+  @type t :: %__MODULE__{
+          kind: kind(),
+          file: Path.t() | nil,
+          detail: String.t() | nil,
+          sections: [String.t()] | nil
+        }
 
-  defexception [:kind, :file, :detail]
+  defexception [:kind, :file, :detail, :sections]
 
   @yaml_unavailable "Authzura's Hasura metadata reader needs {:yaml_elixir, \"~> 2.12\"} in your deps"
 
@@ -44,6 +51,9 @@ defmodule Authzura.Sources.Hasura.Project.Error do
 
   def message(%__MODULE__{kind: :yaml_unavailable, detail: detail}),
     do: "#{@yaml_unavailable} (#{detail})"
+
+  def message(%__MODULE__{kind: :actions_present, file: file, sections: [_ | _] = sections}),
+    do: "actions_present: #{file} (#{Enum.join(sections, ", ")})"
 
   def message(%__MODULE__{kind: kind, file: file, detail: nil}), do: "#{kind}: #{file}"
 
