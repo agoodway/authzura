@@ -22,6 +22,27 @@ every call. `:repo` is the data repo: introspection and `all`/`one` run
 through it. The metadata is read through it too, unless the source names its
 own repo.
 
+## Permission source
+
+Omit `:source` for Hasura. For [native permissions](native.md), use
+`source: {Authzura.Sources.Native, []}`. Native instances default to
+`assignments: :table` and require finite `max_staleness` outside test builds.
+Use `assignments: :claims` when the host supplies the role. The default
+`tenant_session_variables` allowlist is empty.
+
+A native poll checks the system counter, digest and table fingerprint, then
+checks cached tenant versions in one query. Each operation pins its policy.
+Reloading the system invalidates cached roles. A tenant edit takes effect
+after polling or an explicit reload. A stale role fails closed even if the
+system generation is fresh. Inspect cached diagnostics with
+`Authzura.diagnostics(instance, role: id)`.
+
+The cache holds up to `max_tenant_roles` (10,000) and evicts the least
+recently used roles at capacity. Idle entries expire after ten poll intervals.
+Concurrent requests for a role share one load. Up to `max_role_loads` (8)
+loads run together, with `role_load_timeout` (5,000 ms) covering queueing
+and retry. Assignment lookups always query the database.
+
 ## Options
 
 | Option | Default | Meaning |
@@ -105,11 +126,10 @@ The Store loads a **generation**, an immutable snapshot of the metadata and
 the introspected tables, and publishes it for lock-free reads. A generation
 is rebuilt only when something changed:
 
-- Every `poll_interval`, the Store does a cheap version check: the metadata's
+- For Hasura, the Store checks the metadata's
   `resource_version` plus a fingerprint of the tracked tables' columns and
   keys. An unchanged version just renews freshness; a changed one reloads.
-- Authzura polls rather than listening for notifications, so there is no
-  `NOTIFY` or trigger to install. Hasura v2 itself synchronizes metadata
+- The Hasura source requires no trigger or `NOTIFY` setup. Hasura v2 itself synchronizes metadata
   between instances by polling (`HASURA_GRAPHQL_SCHEMA_SYNC_POLL_INTERVAL`).
 - A generation not confirmed current for `max_staleness` fails reads with
   `:stale_permissions`, and a failed load keeps the active generation. Reads
@@ -144,6 +164,9 @@ see [Applying metadata](metadata-apply.md).
 
 ## Testing
 
+Native instances also need sandbox access for supervised tenant loads.
+The infinite staleness setting below requires a test build with test hooks enabled for native instances.
+
 The version poll runs in the Store's own process. Under an Ecto SQL Sandbox
 that process owns no connection, so every poll fails, freshness is never
 renewed, and once `max_staleness` has passed every read returns
@@ -177,6 +200,11 @@ Events are emitted with `:telemetry`:
 | `[:authzura, :query, ...]` | one per statement Authzura issues: `category` (`:transaction_control`, `:setup` or `:data`), `stage` (`:root` or `:preload`), `table`; `stop` adds `rows` |
 | `[:authzura, :preload, ...]` | one per preload node that has parents: `relationship`, `depth`, `parents`; `stop` adds `rows` |
 | `[:authzura, :load \| :reload, ...]` | `instance`, `seq`; `stop` adds `result` and, on failure, `error_class` |
+
+Native access spans report a system role name or `:tenant_role` for tenant
+and unresolved roles. The events `[:authzura, :role_cache, :load]`,
+`[:authzura, :role_cache, :evict]` and `[:authzura, :assignments, :resolve]`
+carry only `instance` and `result`.
 
 On `:exception`, the metadata adds only `kind` and `exception_class` (the
 exception module, `:throw` or `:exit`).

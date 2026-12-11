@@ -17,6 +17,7 @@ if Code.ensure_loaded?(JOSE) do
 
     Options:
 
+      * `mode: :identity` returns verified claims without resolving a role. A token is required.
       * `:key` (required) - a `JOSE.JWK`, a JWK map, a PEM string or a
         binary shared secret. A binary holding `-----BEGIN` anywhere is a
         PEM, read from that marker on (any preamble, such as a BOM,
@@ -142,7 +143,8 @@ if Code.ensure_loaded?(JOSE) do
     option is set, otherwise `{:error, {:invalid_headers, :missing_token}}`.
     Any other non-binary token is rejected.
     """
-    @spec verify(String.t() | nil, keyword() | t()) :: {:ok, Session.t()} | {:error, reason()}
+    @spec verify(String.t() | nil, keyword() | t()) ::
+            {:ok, Session.t() | map()} | {:error, reason()}
     def verify(token, opts) when is_list(opts) do
       with {:ok, prepared} <- prepare(opts), do: verify(token, prepared)
     end
@@ -164,6 +166,9 @@ if Code.ensure_loaded?(JOSE) do
 
     defp check_options(opts) do
       cond do
+        Keyword.has_key?(opts, :mode) and opts[:mode] != :identity ->
+          {:error, {:unsupported_option, :mode}}
+
         Keyword.has_key?(opts, :claims_namespace_path) ->
           {:error, {:unsupported_option, :claims_namespace_path}}
 
@@ -288,14 +293,22 @@ if Code.ensure_loaded?(JOSE) do
     defp config_error(reason), do: {:error, {:invalid_jwt_config, reason}}
 
     defp authenticate(token, _jwk, _algorithms, opts) when token in [nil, ""],
-      do: anonymous(opts[:unauthorized_role])
+      do: anonymous(if(opts[:mode] != :identity, do: opts[:unauthorized_role]))
 
     defp authenticate(token, jwk, algorithms, opts) when is_binary(token) do
       with {:ok, claims} <- verify_signature(token, jwk, algorithms),
            :ok <- check_times(claims, opts),
            :ok <- check_issuer(claims["iss"], opts[:issuer]),
-           :ok <- check_audience(claims["aud"], opts[:audience]),
-           {:ok, raw} <- extract(claims, opts),
+           :ok <- check_audience(claims["aud"], opts[:audience]) do
+        if opts[:mode] == :identity, do: {:ok, claims}, else: session(claims, opts)
+      end
+    end
+
+    defp authenticate(_token, _jwk, _algorithms, _opts),
+      do: {:error, {:invalid_jwt, :signature}}
+
+    defp session(claims, opts) do
+      with {:ok, raw} <- extract(claims, opts),
            {:ok, allowed, default} <- roles(raw) do
         Session.new(raw,
           allowed_roles: allowed,
@@ -304,9 +317,6 @@ if Code.ensure_loaded?(JOSE) do
         )
       end
     end
-
-    defp authenticate(_token, _jwk, _algorithms, _opts),
-      do: {:error, {:invalid_jwt, :signature}}
 
     defp anonymous(nil), do: {:error, {:invalid_headers, :missing_token}}
     defp anonymous(role), do: Session.new(%{}, default_role: role)

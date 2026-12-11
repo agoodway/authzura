@@ -16,8 +16,6 @@ defmodule Authzura.Sources.Hasura.MigrationFile do
   # nothing truncated. The same steps always render the same text, and the
   # text evaluates back to the steps. Igniter formats the file it writes.
 
-  alias Authzura.Sources.Hasura.Transition
-
   @inspect_opts [
     pretty: true,
     limit: :infinity,
@@ -28,18 +26,24 @@ defmodule Authzura.Sources.Hasura.MigrationFile do
 
   @doc """
   The migration body for `steps`. `opts[:comment]` is written as comment
-  lines above `change/0`.
+  lines above `change/0`. Set `helpers: :native` for native transitions.
   """
-  @spec body([Transition.step()], :baseline | :change, keyword()) :: String.t()
+  @spec body([{tuple(), keyword()}], :baseline | :change, keyword()) :: String.t()
   def body(steps, kind, opts \\ []) when is_list(steps) and kind in [:baseline, :change] do
     """
-    import Authzura.Migration
+    #{helpers(opts[:helpers])}
 
     #{comment(opts[:comment])}def change do
-      #{call(kind)}(#{inspect(steps, @inspect_opts)})
+      #{call(kind)}(#{inspect(steps, @inspect_opts)}#{source_opts(opts[:source])})
     end
     """
   end
+
+  defp source_opts(prefix: prefix), do: ", prefix: " <> inspect(prefix, @inspect_opts)
+  defp source_opts(_), do: ""
+
+  defp helpers(nil), do: "import Authzura.Migration"
+  defp helpers(:native), do: "use Authzura.Native.Migration"
 
   defp comment(nil), do: ""
 

@@ -22,6 +22,12 @@ defmodule Authzura.FixtureSchema do
     audit.article_events
   )
 
+  @native ~w(
+    authzura.roles authzura.permissions authzura.relationships
+    authzura.tracked_tables authzura.tracked_functions authzura.function_permissions
+    authzura.user_roles authzura.audit_events
+  )
+
   @tracked [
     {"public", "organizations"},
     {"public", "users"},
@@ -47,12 +53,26 @@ defmodule Authzura.FixtureSchema do
   @doc """
   Truncates every fixture table, plus `hdb_catalog.hdb_metadata` unless
   `hasura_catalog: false` is given (the parity suite's catalog belongs to a
-  real Hasura).
+  real Hasura). Pass `native: false` for databases without the native schema.
   """
   @spec truncate(module(), keyword()) :: :ok
   def truncate(repo, opts \\ []) do
-    tables = opts |> Keyword.get(:hasura_catalog, true) |> tables() |> Enum.join(", ")
-    repo.query!("TRUNCATE #{tables} CASCADE")
+    native = if Keyword.get(opts, :native, true), do: @native, else: []
+    tables = (native ++ tables(Keyword.get(opts, :hasura_catalog, true))) |> Enum.join(", ")
+    sql = "TRUNCATE #{tables} CASCADE"
+
+    if native == [] do
+      repo.query!(sql)
+    else
+      {:ok, _} =
+        repo.transaction(fn ->
+          repo.query!("SET LOCAL authzura.system_write = 'on'")
+          repo.query!(sql)
+          # The policy TRUNCATE triggers invalidate the system version.
+          repo.query!("TRUNCATE authzura.policy_versions")
+        end)
+    end
+
     :ok
   end
 

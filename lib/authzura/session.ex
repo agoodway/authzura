@@ -6,11 +6,18 @@ defmodule Authzura.Session do
   carries the effective role under `"x-hasura-role"`.
   """
 
+  alias Authzura.FilterRules
+
   @enforce_keys [:role, :vars]
-  defstruct [:role, :vars]
+  defstruct [:role, :vars, :tenant, :stamp]
 
   @typedoc "A session: `role` is the effective role, `vars` the lowercase `x-hasura-*` map."
-  @type t :: %__MODULE__{role: String.t(), vars: %{String.t() => String.t()}}
+  @type t :: %__MODULE__{
+          role: String.t(),
+          vars: %{String.t() => String.t()},
+          tenant: String.t() | nil,
+          stamp: {atom(), String.t() | :system} | nil
+        }
 
   @typedoc """
   Why a session was refused: `:conflicting_keys` (keys differing only in case
@@ -18,7 +25,8 @@ defmodule Authzura.Session do
   `:role_not_allowed` (the role is not in `:allowed_roles`) or `:no_role`
   (no requested, claimed or default role). All are bad input.
   """
-  @type kind :: :conflicting_keys | :invalid_key | :role_not_allowed | :no_role
+  @type kind ::
+          :conflicting_variable | :conflicting_keys | :invalid_key | :role_not_allowed | :no_role
 
   @typedoc "`{:invalid_session, kind, term}`; the term is the offending key or role, or `nil`."
   @type error :: {:invalid_session, kind(), term()}
@@ -29,6 +37,9 @@ defmodule Authzura.Session do
 
   @doc """
   Normalizes raw session variables and resolves the effective role.
+
+  With `aliases: :native`, `x-authzura-*` aliases are folded before resolving the role.
+  The optional `:tenant` is carried through without granting an assignment stamp.
 
   Options: `:allowed_roles`, `:default_role` and `:requested_role`.
   The requested role (option, then the map's `x-hasura-role`) falls back to
@@ -54,10 +65,10 @@ defmodule Authzura.Session do
   """
   @spec new(map(), keyword()) :: {:ok, t()} | {:error, error()}
   def new(raw, opts) when is_map(raw) and is_list(opts) do
-    with {:ok, folded} <- normalize_vars(raw),
+    with {:ok, folded} <- normalize_vars(raw, opts[:aliases]),
          vars = Map.drop(folded, @dropped),
          {:ok, role} <- resolve_role(vars, opts) do
-      {:ok, %__MODULE__{role: role, vars: Map.put(vars, @role_key, role)}}
+      {:ok, %__MODULE__{role: role, tenant: opts[:tenant], vars: Map.put(vars, @role_key, role)}}
     end
   end
 
@@ -70,12 +81,37 @@ defmodule Authzura.Session do
   values, and every key must be a string.
   """
   @spec normalize_vars(map()) :: {:ok, map()} | {:error, error()}
-  def normalize_vars(raw) when is_map(raw), do: Enum.reduce_while(raw, {:ok, %{}}, &put_var/2)
+  def normalize_vars(raw) when is_map(raw), do: normalize_vars(raw, nil)
 
-  defp put_var({key, _value}, _acc) when not is_binary(key),
+  @doc "Sets the lookup key and the role name visible to predicates independently. A key change clears the assignment stamp."
+  @spec with_role(t(), String.t(), String.t()) :: t()
+  def with_role(%__MODULE__{vars: vars} = session, key, name)
+      when is_binary(key) and is_binary(name),
+      do: %{
+        session
+        | role: key,
+          stamp: if(key == session.role, do: session.stamp),
+          vars: Map.put(vars, @role_key, name)
+      }
+
+  defp normalize_vars(raw, aliases) do
+    case Enum.reduce_while(raw, {:ok, %{}}, &put_var(&1, &2, aliases)) do
+      {:error, {:invalid_session, :conflicting_keys, key}} when aliases == :native ->
+        {:error, {:invalid_session, :conflicting_variable, key}}
+
+      result ->
+        result
+    end
+  end
+
+  defp put_var({key, _value}, _acc, _) when not is_binary(key),
     do: {:halt, {:error, {:invalid_session, :invalid_key, key}}}
 
-  defp put_var({key, value}, acc), do: key |> String.downcase() |> put_folded(value, acc)
+  defp put_var({key, value}, acc, aliases),
+    do: key |> String.downcase() |> canonical(aliases) |> put_folded(value, acc)
+
+  defp canonical("x-authzura-" <> _ = key, :native), do: FilterRules.session_name(key)
+  defp canonical(key, _), do: key
 
   defp put_folded(@prefix <> _ = key, value, {:ok, vars}),
     do: vars |> Map.get(key, value) |> merge(key, value, vars)

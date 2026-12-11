@@ -16,12 +16,13 @@ defmodule Authzura.Model.Snapshot do
   alias Authzura.Model.{Diagnostic, Permission, Table}
 
   @enforce_keys [:version]
-  defstruct [:version, tables: %{}, permissions: %{}, functions: %{}, diagnostics: []]
+  defstruct [:version, roles: %{}, tables: %{}, permissions: %{}, functions: %{}, diagnostics: []]
 
   @typedoc "A function's schema and name."
   @type function_ref :: {schema :: String.t(), name :: String.t()}
 
   @type t :: %__MODULE__{
+          roles: %{String.t() => %{name: String.t(), system?: true}},
           tables: %{Table.table_ref() => Table.t()},
           permissions: %{
             {String.t(), Table.table_ref(), Permission.operation()} => Permission.t()

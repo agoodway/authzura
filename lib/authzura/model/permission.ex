@@ -12,12 +12,21 @@ defmodule Authzura.Model.Permission do
   alias Authzura.AST
   alias Authzura.Model.{Diagnostic, Table}
 
+  @root_fields %{
+    "select" => :select,
+    "select_by_pk" => :select_by_pk,
+    "select_aggregate" => :select_aggregate
+  }
+
   @enforce_keys [:role, :table, :operation]
   defstruct [
     :role,
     :table,
     :operation,
     filter: nil,
+    fenced_filter: nil,
+    fenced_check: nil,
+    fence_guard: nil,
     columns: [],
     column_set: nil,
     limit: nil,
@@ -38,6 +47,9 @@ defmodule Authzura.Model.Permission do
           table: Table.table_ref(),
           operation: operation(),
           filter: AST.t() | nil,
+          fenced_filter: AST.t() | nil,
+          fenced_check: AST.t() | nil,
+          fence_guard: AST.t() | nil,
           columns: [String.t()],
           column_set: MapSet.t(String.t()) | nil,
           limit: non_neg_integer() | nil,
@@ -74,4 +86,28 @@ defmodule Authzura.Model.Permission do
   @spec allows?(t(), String.t()) :: boolean()
   def allows?(%__MODULE__{column_set: %MapSet{} = set}, column), do: MapSet.member?(set, column)
   def allows?(%__MODULE__{columns: columns}, column), do: column in columns
+
+  @doc "Checks an explicit list of columns against the introspected table."
+  @spec columns(term(), Table.t()) :: {:ok, keyword()} | {:error, [{[String.t()], term()}]}
+  def columns(names, %Table{columns: columns}) when is_list(names) do
+    case Enum.reject(names, &(is_binary(&1) and is_map_key(columns, &1))) do
+      [] -> {:ok, columns: Enum.uniq(names)}
+      unknown -> {:error, Enum.map(unknown, &{["columns"], {:unknown_column, &1}})}
+    end
+  end
+
+  def columns(names, _table), do: {:error, [{["columns"], {:invalid_columns, names}}]}
+
+  @doc "Resolves the supported query root field names, with nil granting all roots."
+  @spec root_fields(term()) :: {:ok, keyword()} | {:error, [{[String.t()], term()}]}
+  def root_fields(nil), do: {:ok, root_fields: :all}
+
+  def root_fields(names) when is_list(names) do
+    case Enum.reject(names, &is_map_key(@root_fields, &1)) do
+      [] -> {:ok, root_fields: names |> Enum.map(&Map.fetch!(@root_fields, &1)) |> Enum.uniq()}
+      unknown -> {:error, Enum.map(unknown, &{["query_root_fields"], {:invalid_root_field, &1}})}
+    end
+  end
+
+  def root_fields(names), do: {:error, [{["query_root_fields"], {:invalid_root_field, names}}]}
 end

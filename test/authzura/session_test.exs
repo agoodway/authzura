@@ -109,4 +109,40 @@ defmodule Authzura.SessionTest do
 
     assert {:error, {:invalid_session, :invalid_key, :k}} = Session.normalize_vars(%{k: "1"})
   end
+
+  test "native aliases fold before role resolution and tenant is retained" do
+    vars = %{
+      "X-Authzura-User-Id" => "4",
+      "x-authzura-role" => "member",
+      "x-authzura-admin-secret" => "discard"
+    }
+
+    assert {:ok, session} = Session.new(vars, aliases: :native, tenant: "org")
+    assert session.vars == %{"x-hasura-user-id" => "4", "x-hasura-role" => "member"}
+    assert session.tenant == "org"
+    assert is_nil(session.stamp)
+    assert {:ok, other} = Session.new(vars, default_role: "guest")
+    assert other.vars == %{"x-hasura-role" => "guest"}
+  end
+
+  test "conflicting aliases fail closed" do
+    vars = %{"X-Authzura-User-Id" => "4", "x-hasura-user-id" => "5"}
+
+    assert {:error, {:invalid_session, :conflicting_variable, "x-hasura-user-id"}} =
+             Session.new(vars, aliases: :native, default_role: "guest")
+  end
+
+  test "role lookup key and predicate variable are independent" do
+    {:ok, session} = Session.new(%{}, default_role: "old", tenant: "org")
+    resolved = Session.with_role(session, "id", "base")
+    assert resolved.role == "id"
+    assert resolved.vars["x-hasura-role"] == "base"
+    assert resolved.tenant == "org"
+  end
+
+  test "changing a role key invalidates assignment resolution" do
+    session = %Session{role: "id", vars: %{}, stamp: {__MODULE__, :system}}
+    assert Session.with_role(session, "id", "base").stamp == session.stamp
+    assert is_nil(Session.with_role(session, "other", "base").stamp)
+  end
 end

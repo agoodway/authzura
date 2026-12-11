@@ -365,4 +365,79 @@ defmodule Authzura.ValidatorTest do
 
     assert Validator.validate(snapshot, Postgres) == granted
   end
+
+  describe "permission validation without table checks" do
+    defp validate_one(%Permission{role: role, operation: operation} = permission) do
+      source = snapshot([permission])
+      validated = Validator.validate(source, Postgres)
+
+      {permissions, diagnostics} =
+        Validator.validate_permissions(source.permissions, validated.tables, Postgres)
+
+      assert permissions == validated.permissions
+      assert diagnostics == Enum.filter(validated.diagnostics, &(&1.role == role))
+      permissions[{role, @things, operation}].status
+    end
+
+    test "a standalone write without a table is denied" do
+      update = %{select(owner_filter()) | operation: :update}
+      key = {update.role, @things, :update}
+
+      assert {%{^key => %Permission{status: {:denied, _}}}, [%Diagnostic{severity: :warning}]} =
+               Validator.validate_permissions(%{key => update}, %{}, Postgres)
+    end
+
+    test "an invalid insert check denies with a warning" do
+      insert = %{select(nil) | operation: :insert, check: {:compare, "gone", :eq, {:literal, 1}}}
+
+      assert {:denied,
+              [
+                %Diagnostic{
+                  severity: :warning,
+                  operation: :insert,
+                  path: ["check"],
+                  reason: {:unknown_column, @things, "gone"}
+                }
+              ]} = validate_one(insert)
+    end
+
+    test "presets require a known, bindable column" do
+      update = %{select(owner_filter()) | operation: :update}
+
+      for name <- ["gone", "span"] do
+        permission = %{update | presets: %{name => {:session, "x-hasura-user-id"}}}
+
+        assert {:denied, [%Diagnostic{severity: :warning, path: ["presets", ^name]}]} =
+                 validate_one(permission)
+      end
+
+      assert :ok = validate_one(%{update | presets: %{"id" => {:session, "x-hasura-user-id"}}})
+    end
+
+    test "a type mismatch in the fenced select filter denies the permission" do
+      invalid = {:compare, "id", :like, {:literal, "x"}}
+      permission = Map.replace(select(owner_filter()), :fenced_filter, invalid)
+
+      assert {:denied, [%Diagnostic{severity: :deny, path: ["fenced_filter"]}]} =
+               validate_one(permission)
+    end
+
+    test "update and delete filters, fenced writes and guards are checked" do
+      invalid = {:compare, "gone", :eq, {:literal, 1}}
+
+      for {op, field} <- [
+            delete: :filter,
+            update: :filter,
+            update: :fenced_filter,
+            update: :fenced_check,
+            update: :fence_guard
+          ] do
+        permission = %{select(owner_filter()) | operation: op} |> Map.replace(field, invalid)
+        path = [Atom.to_string(field)]
+
+        assert {:denied, [%Diagnostic{severity: :warning, path: ^path}]} =
+                 validate_one(permission)
+      end
+    end
+  end
 end

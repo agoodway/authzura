@@ -562,4 +562,27 @@ defmodule Authzura.JWTTest do
       end
     end
   end
+
+  test "identity verifies a subject without role claims and preserves verification failures" do
+    claims = %{"sub" => "subject", "exp" => @now + 10}
+    assert {:ok, ^claims} = verify(sign(claims), mode: :identity)
+    header = Base.url_encode64(~s({"alg":"none"}), padding: false)
+
+    for token <- [
+          "#{header}.e30.",
+          sign(claims, secret: String.duplicate("x", 40)),
+          sign(%{"exp" => @now - 1})
+        ] do
+      assert {:error, {:invalid_jwt, _}} = expected = verify(token)
+      assert verify(token, mode: :identity) == expected
+    end
+
+    assert {:error, {:invalid_headers, :missing_token}} =
+             verify(nil, mode: :identity, unauthorized_role: "guest")
+  end
+
+  test "an unknown mode cannot fall back to an anonymous session" do
+    assert {:error, {:unsupported_option, :mode}} =
+             verify(nil, mode: "identity", unauthorized_role: "guest")
+  end
 end

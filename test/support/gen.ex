@@ -551,4 +551,20 @@ defmodule Authzura.Gen do
   end
 
   defp id(c), do: c |> :erlang.phash2() |> Integer.to_string(16) |> String.downcase()
+
+  @doc "A native grant pair with independent column sets, fixture boundaries and session."
+  @spec native_pair() :: StreamData.t(map())
+  def native_pair do
+    columns =
+      member_of([["id"], ["id", "title"], ["id", "author_id"], ["id", "title", "author_id"]])
+
+    fixed_map(%{
+      base: columns,
+      tenant: columns,
+      floor: integer(1..45),
+      ceiling: integer(1..45),
+      published_ids: list_of(integer(1..45), max_length: 45),
+      published: boolean()
+    })
+  end
 end

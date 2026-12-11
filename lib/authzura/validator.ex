@@ -4,12 +4,11 @@ defmodule Authzura.Validator do
   source loads, before publishing it, and `mix authzura.check` runs it on
   what it loads, so every `Authzura.Source` gets the same checks.
 
-    * **Filters.** Every `:select` permission whose status is `:ok` has its
-      filter compiled with `Authzura.Compiler` in validation mode
-      (`session: :validate`), which type-checks session references without
-      binding values. A failure denies the permission
-      (`{:denied, [diagnostic]}`) and adds the same `:deny` diagnostic, with
-      path `["filter"]`, to the snapshot.
+    * **Predicates and presets.** Each enforceable permission is checked
+      with `Authzura.Compiler` in validation mode (`session: :validate`), which
+      type-checks session references without binding values. Failure denies
+      the permission and records its failing field. Read failures have
+      severity `:deny` and write failures retain `:warning`.
     * **Root fields.** A permission whose `query_root_fields` name
       `select_by_pk` while the role cannot select every primary key column
       (or the table has none) is denied, path `["query_root_fields"]`,
@@ -42,7 +41,7 @@ defmodule Authzura.Validator do
 
     * **Unquotable names.** Ecto raises, when it builds a query, on a schema,
       table or column name holding `"`. A table with such a name (its schema,
-      its own name or a column's) has every `:ok` select permission denied,
+      its own name or a column's) has every `:ok` permission denied,
       path `[]`, reason `{:unquotable_identifier, name}`. A relationship to
       it is a `:warning` with the same reason and stays not preloadable, and
       a filter through such a relationship is denied as `{:unknown_table, ref}`.
@@ -66,10 +65,7 @@ defmodule Authzura.Validator do
       ) do
     unquotable = unquotable_names(tables)
     {checked, warnings} = collect(tables, &check_table(&1, tables, unquotable, adapter))
-    quotable = Map.drop(checked, Map.keys(unquotable))
-
-    {permissions, denials} =
-      collect(permissions, &check_permission(&1, {quotable, unquotable}, adapter))
+    {permissions, denials} = snapshot_permissions(permissions, checked, unquotable, adapter)
 
     %{
       snapshot
@@ -77,6 +73,36 @@ defmodule Authzura.Validator do
         permissions: permissions,
         diagnostics: existing ++ warnings ++ denials ++ other_kind_warnings(permissions, checked)
     }
+  end
+
+  @typep permissions :: %{
+           {String.t(), Table.table_ref(), Permission.operation()} => Permission.t()
+         }
+
+  @doc "Validates permissions against an existing set of checked tables and relationships."
+  @spec validate_permissions(permissions(), %{Table.table_ref() => Table.t()}, module()) ::
+          {permissions(), [Diagnostic.t()]}
+  def validate_permissions(permissions, tables, adapter) do
+    validate_permissions(permissions, tables, unquotable_names(tables), adapter)
+  end
+
+  # With no introspected schema, preserve the source's original write diagnostics.
+  # No write is indexed without its table.
+  defp snapshot_permissions(permissions, tables, unquotable, adapter)
+       when map_size(tables) == 0 do
+    {reads, writes} =
+      Map.split_with(permissions, fn {_, permission} -> permission.operation == :select end)
+
+    {checked, diagnostics} = validate_permissions(reads, tables, unquotable, adapter)
+    {Map.merge(checked, writes), diagnostics}
+  end
+
+  defp snapshot_permissions(permissions, tables, unquotable, adapter),
+    do: validate_permissions(permissions, tables, unquotable, adapter)
+
+  defp validate_permissions(permissions, tables, unquotable, adapter) do
+    quotable = Map.drop(tables, Map.keys(unquotable))
+    collect(permissions, &check_permission(&1, {quotable, unquotable}, adapter))
   end
 
   # Allowed columns of base kind `:other`, one warning per table.
@@ -210,24 +236,22 @@ defmodule Authzura.Validator do
   defp key_kind(false, %Column{name: name, pg_type: pg_type}),
     do: {:unsupported_key_kind, name, pg_type}
 
-  # Permission filters.
-
   defp check_permission(
-         {key, %Permission{operation: :select, status: :ok, role: role, table: ref} = perm},
+         {key, %Permission{operation: operation, status: :ok, role: role, table: ref} = perm},
          {tables, unquotable},
          adapter
        ) do
     with :ok <- quotable(ref, unquotable),
          :ok <- by_pk_root(perm, tables),
-         :ok <- filter_compiles(perm, tables, adapter) do
+         :ok <- validate_fields(perm, tables, adapter) do
       {{key, perm}, []}
     else
       {:error, path, reason} ->
         diagnostic = %Diagnostic{
-          severity: :deny,
+          severity: if(operation == :select, do: :deny, else: :warning),
           role: role,
           table: ref,
-          operation: :select,
+          operation: operation,
           path: path,
           reason: reason
         }
@@ -248,7 +272,10 @@ defmodule Authzura.Validator do
   # Hasura refuses, as inconsistent metadata, a `select_by_pk` root field
   # for a role that cannot select every primary key column (or on a table
   # without one).
-  defp by_pk_root(%Permission{root_fields: fields, table: ref, columns: columns}, tables)
+  defp by_pk_root(
+         %Permission{operation: :select, root_fields: fields, table: ref, columns: columns},
+         tables
+       )
        when is_list(fields) do
     with true <- :select_by_pk in fields,
          {:ok, %Table{primary_key: pk}} <- Table.fetch(tables, ref) do
@@ -267,16 +294,50 @@ defmodule Authzura.Validator do
   defp missing_key(_pk, missing),
     do: {:error, ["query_root_fields"], {:select_by_pk_without_primary_key, missing}}
 
-  defp filter_compiles(perm, tables, adapter) do
-    with {:error, reason} <- compile_filter(perm, tables, adapter),
-         do: {:error, ["filter"], reason}
-  end
-
-  defp compile_filter(%Permission{table: ref, filter: filter}, tables, adapter) do
+  defp validate_fields(%Permission{table: ref} = permission, tables, adapter) do
     with {:ok, table} <- Table.fetch(tables, ref),
          ctx = Compiler.root_ctx(table, tables, :validate, adapter, :permission),
-         {:ok, _dynamic} <- Compiler.compile(filter, ctx) do
-      :ok
+         :ok <- validate_predicates(permission, ctx) do
+      validate_presets(permission.presets, ctx)
+    else
+      {:error, reason} -> {:error, ["filter"], reason}
+      {:error, _path, _reason} = error -> error
     end
+  end
+
+  @predicates [:filter, :check, :fenced_filter, :fenced_check, :fence_guard]
+
+  defp validate_predicates(%Permission{} = permission, ctx) do
+    Enum.find_value(@predicates, :ok, fn field ->
+      ast = Map.fetch!(permission, field)
+
+      if required?(permission.operation, field) or not is_nil(ast),
+        do: predicate_error(field, ast, ctx)
+    end)
+  end
+
+  defp predicate_error(field, ast, ctx) do
+    case Compiler.compile(ast, ctx) do
+      {:ok, _dynamic} -> nil
+      {:error, reason} -> {:error, [Atom.to_string(field)], reason}
+    end
+  end
+
+  defp required?(:insert, :check), do: true
+  defp required?(op, :filter) when op in [:select, :update, :delete], do: true
+  defp required?(_op, _field), do: false
+
+  defp validate_presets(presets, %{table: %Table{columns: columns} = table} = ctx) do
+    presets
+    |> Enum.sort()
+    |> Enum.find_value(:ok, fn {name, operand} ->
+      with {:ok, column} <- Map.fetch(columns, name),
+           :ok <- Compiler.validate_preset(operand, column, ctx) do
+        nil
+      else
+        :error -> {:error, ["presets", name], {:unknown_column, Table.ref(table), name}}
+        {:error, reason} -> {:error, ["presets", name], reason}
+      end
+    end)
   end
 end

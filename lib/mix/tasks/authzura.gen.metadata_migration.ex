@@ -80,7 +80,6 @@ if Code.ensure_loaded?(Igniter.Mix.Task) do
 
     alias Authzura.Sources.Hasura.Catalog.Baseline
     alias Igniter.Libs.Ecto, as: IgniterEcto
-    alias Igniter.Mix.Task.Info
 
     @address_switches [
       source: :keep,
@@ -99,7 +98,7 @@ if Code.ensure_loaded?(Igniter.Mix.Task) do
 
     @impl Igniter.Mix.Task
     def info(_argv, _composing_task),
-      do: %Info{group: :authzura, schema: @switches, positional: [:name], required: [:repo]}
+      do: MixTask.migration_info(@switches)
 
     @impl Igniter.Mix.Task
     def parse_argv(argv), do: MixTask.args!(__MODULE__, argv, @usage)

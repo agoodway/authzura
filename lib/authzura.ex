@@ -1,11 +1,11 @@
 defmodule Authzura do
   @moduledoc """
-  Enforces Hasura v2 select permissions on Ecto reads.
+  Enforces Hasura v2 and native PostgreSQL permissions on Ecto queries.
 
-  Authzura reads a Hasura v2 project's permission metadata and applies it to
-  Ecto queries: row filters, columns, limits, root fields and relationship
-  preloads. It is read-only, and anything it cannot enforce is denied (fail
-  closed). Expected denials are `{:error, reason}`, catalogued in
+  Authzura applies row filters, columns, limits, root fields and relationship
+  permissions to reads. It also compiles write scopes. The default source
+  reads Hasura metadata. The [native source](native.html) stores policy,
+  tenant roles and assignments in PostgreSQL. Both deny by default. Expected denials are `{:error, reason}`, catalogued in
   `Authzura.Error`; the `!` variants raise that exception.
 
   ## Choosing a function
@@ -15,8 +15,9 @@ defmodule Authzura do
   | compose the permission into your own `Repo` call | `scope/3` |
   | enforce columns and the row limit yourself (integration primitive) | `filter_rows/3` |
   | have Authzura run the read | `all/3`, `one/3`, `get/4` (and the `!` variants) |
-  | accept untrusted, Hasura-shaped (JSON) input | `scope_input/4`, `all_input/4` |
+  | accept untrusted JSON input | `scope_input/4`, `all_input/4` |
   | inspect what a role may do | `permission/3`, `allowed_columns/3`, `validate_columns/4`, `authorize_function/3`, `function_allowed?/3`, `function_roles/2` |
+  | compile an explicit write grant | `write_scope/4` |
   | check readiness and freshness | `status/1`, `diagnostics/1`, `reload/1` |
 
   Prefer the executors (`all/3`, `one/3`, `get/4`, `all_input/4`): they run
@@ -101,7 +102,7 @@ defmodule Authzura do
   }
 
   alias Authzura.Model.{Diagnostic, Permission, Snapshot}
-  alias Authzura.Store.Generation
+  alias Authzura.Store.{Generation, RoleCache}
   alias Ecto.{Query, Queryable}
 
   @doc """
@@ -151,6 +152,10 @@ defmodule Authzura do
   """
   @spec diagnostics(atom()) :: {:ok, [Diagnostic.t()]} | {:error, :not_ready}
   def diagnostics(instance \\ __MODULE__), do: Store.diagnostics(instance)
+
+  @doc "Returns diagnostics for a cached tenant role in this generation."
+  @spec diagnostics(atom(), role: String.t()) :: {:ok, [Diagnostic.t()]} | {:error, :not_ready}
+  def diagnostics(instance, role: id) when is_binary(id), do: RoleCache.diagnostics(instance, id)
 
   @doc """
   Loads and publishes a new generation now, for example after migrations.
@@ -208,12 +213,11 @@ defmodule Authzura do
   """
   @spec scope(Queryable.t(), Session.t(), keyword()) ::
           {:ok, Query.t()} | {:error, reason()}
-  def scope(queryable, %Session{role: role} = session, opts \\ []) do
+  def scope(queryable, %Session{} = session, opts \\ []) do
     opts = Options.call!(opts)
 
-    Telemetry.access_span(:scope, %{instance: opts[:instance], role: role}, fn ->
-      with {:ok, generation} <- current(opts),
-           {:ok, %Plan{query: query}} <- Scope.build(queryable, session, generation, opts),
+    access(:scope, opts, session, %{}, fn generation, session ->
+      with {:ok, %Plan{query: query}} <- Scope.build(queryable, session, generation, opts),
            do: {:ok, query}
     end)
   end
@@ -252,7 +256,7 @@ defmodule Authzura do
   def write_scope(schema, %Session{} = session, operation, opts \\ []) when is_atom(schema) do
     opts = Options.write!(opts)
 
-    with {:ok, generation} <- current(opts),
+    with {:ok, generation, session} <- view(opts, session),
          do: WriteScope.build(schema, session, operation, generation)
   end
 
@@ -342,17 +346,12 @@ defmodule Authzura do
   """
   @spec filter_rows(Queryable.t(), Session.t(), keyword()) ::
           {:ok, Query.t(), Permission.t()} | {:error, reason()}
-  def filter_rows(queryable, %Session{role: role} = session, opts \\ []) do
+  def filter_rows(queryable, %Session{} = session, opts \\ []) do
     opts = Options.filter_rows!(opts)
 
-    Telemetry.access_span(
-      :scope,
-      %{instance: opts[:instance], role: role, mode: :filter_rows},
-      fn ->
-        with {:ok, generation} <- current(opts),
-             do: Scope.filter_rows(queryable, session, generation, opts)
-      end
-    )
+    access(:scope, opts, session, %{mode: :filter_rows}, fn generation, session ->
+      Scope.filter_rows(queryable, session, generation, opts)
+    end)
   end
 
   @doc """
@@ -376,7 +375,7 @@ defmodule Authzura do
   def permission(%Session{} = session, queryable, opts \\ []) do
     opts = Options.call!(opts)
 
-    with {:ok, generation} <- current(opts),
+    with {:ok, generation, session} <- view(opts, session),
          do: Scope.permission(queryable, session, generation, opts)
   end
 
@@ -430,12 +429,12 @@ defmodule Authzura do
   """
   @spec authorize_function(Session.t(), function_ref(), keyword()) ::
           :ok | {:error, :forbidden | Store.unavailable()}
-  def authorize_function(%Session{role: role}, function_ref, opts \\ []) do
+  def authorize_function(%Session{} = session, function_ref, opts \\ []) do
     opts = Options.call!(opts)
 
-    with {:ok, generation} <- current(opts),
+    with {:ok, generation, session} <- view(opts, session),
          {:ok, ref} <- function_ref(function_ref, generation),
-         true <- Generation.function_allowed?(generation, role, ref) do
+         true <- Generation.function_allowed?(generation, session.role, ref) do
       :ok
     else
       {:error, _reason} = error -> error
@@ -507,7 +506,7 @@ defmodule Authzura do
       when is_list(columns) do
     opts = Options.call!(opts)
 
-    with {:ok, generation} <- current(opts),
+    with {:ok, generation, session} <- view(opts, session),
          do: Scope.validate_columns(queryable, session, generation, columns, opts)
   end
 
@@ -647,7 +646,7 @@ defmodule Authzura do
   @spec get(Queryable.t(), Session.t(), term(), keyword()) ::
           {:ok, map() | nil} | {:error, reason() | Get.reason()}
   def get(queryable, %Session{} = session, pk, opts \\ []),
-    do: execute_with(session, opts, :one, &Get.build(queryable, session, pk, &1, &2))
+    do: execute_with(session, opts, :one, &Get.build(queryable, &2, pk, &1, &3))
 
   @doc """
   Like `get/4`, but returns the row (or `nil`) and raises `Authzura.Error` on
@@ -699,12 +698,11 @@ defmodule Authzura do
   """
   @spec scope_input(Queryable.t(), Session.t(), term(), keyword()) ::
           {:ok, Query.t()} | {:error, reason() | Input.reason()}
-  def scope_input(queryable, %Session{role: role} = session, input, opts \\ []) do
+  def scope_input(queryable, %Session{} = session, input, opts \\ []) do
     opts = Options.call!(opts)
 
-    Telemetry.access_span(:scope, %{instance: opts[:instance], role: role}, fn ->
-      with {:ok, generation} <- current(opts),
-           {:ok, %Plan{query: query} = plan} <-
+    access(:scope, opts, session, %{}, fn generation, session ->
+      with {:ok, %Plan{query: query} = plan} <-
              Input.build(queryable, session, input, generation, opts),
            :ok <- Executor.check_input(plan),
            do: {:ok, query}
@@ -758,23 +756,47 @@ defmodule Authzura do
           session,
           opts,
           :all,
-          &Input.build(queryable, session, input, &1, internal ++ &2)
+          &Input.build(queryable, &2, input, &1, internal ++ &3)
         )
 
   defp execute(queryable, session, opts, mode),
-    do: execute_with(session, opts, mode, &Scope.build(queryable, session, &1, &2))
+    do: execute_with(session, opts, mode, &Scope.build(queryable, &2, &1, &3))
 
   # The execute span covers building the plan too, so every denial is
-  # observable. `build` takes the generation and the build options.
-  defp execute_with(%Session{role: role}, opts, mode, build) do
+  # observable. `build` takes the pinned generation, resolved session and build options.
+  defp execute_with(%Session{} = session, opts, mode, build) do
     opts = Options.call!(opts)
-    metadata = %{instance: opts[:instance], role: role, mode: mode}
 
-    Telemetry.access_span(:execute, metadata, fn ->
-      with {:ok, generation} <- current(opts),
-           {:ok, plan} <- build.(generation, build_opts(opts, mode)),
+    access(:execute, opts, session, %{mode: mode}, fn generation, session ->
+      with {:ok, plan} <- build.(generation, session, build_opts(opts, mode)),
            do: Executor.run(plan, mode)
     end)
+  end
+
+  defp access(event, opts, session, metadata, build) do
+    instance = Keyword.fetch!(opts, :instance)
+    metadata = Map.put(metadata, :instance, instance)
+
+    case view(opts, session) do
+      {:ok, generation, resolved} ->
+        role = Telemetry.role(generation, resolved.role)
+
+        Telemetry.access_span(event, Map.put(metadata, :role, role), fn ->
+          build.(generation, resolved)
+        end)
+
+      {:error, _} = error ->
+        role = Telemetry.unresolved_role(instance, session.role)
+        Telemetry.access_span(event, Map.put(metadata, :role, role), fn -> error end)
+    end
+  end
+
+  defp view(opts, session) do
+    with {:ok, generation} <- current(opts),
+         {:ok, _, _} = resolved <- RoleCache.view(opts[:instance], generation, session) do
+      if hook = opts[:after_view], do: hook.()
+      resolved
+    end
   end
 
   # `:one` needs only two rows to tell one from many.

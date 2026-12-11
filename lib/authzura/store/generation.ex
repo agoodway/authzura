@@ -14,8 +14,9 @@ defmodule Authzura.Store.Generation do
   """
 
   alias Authzura.AST
-  alias Authzura.Model.{Permission, Snapshot, Table}
+  alias Authzura.Model.{Permission, RoleOverlay, Snapshot, Table}
   alias Authzura.Options
+  alias Authzura.Sources.Native
 
   @enforce_keys [
     :instance,
@@ -28,7 +29,7 @@ defmodule Authzura.Store.Generation do
     :config,
     :freshness
   ]
-  defstruct @enforce_keys ++ [admin: %{}]
+  defstruct @enforce_keys ++ [admin: %{}, write_permissions: %{}, role_cache: nil]
 
   @type t :: %__MODULE__{
           instance: atom(),
@@ -38,10 +39,67 @@ defmodule Authzura.Store.Generation do
           version: term(),
           snapshot: Snapshot.t(),
           templates: %{{String.t(), Table.table_ref()} => {Permission.t(), AST.t()}},
+          write_permissions: %{
+            {String.t(), Table.table_ref(), :insert | :update | :delete} => Permission.t()
+          },
           config: map(),
+          role_cache: :ets.tid() | nil,
           freshness: :atomics.atomics_ref(),
           admin: %{Table.table_ref() => {Permission.t(), AST.t()}}
         }
+
+  @doc "Merges a validated tenant overlay into the generation it was derived from."
+  @spec overlay(t(), RoleOverlay.t()) :: {:ok, t()} | {:error, :forbidden}
+  def overlay(
+        %__MODULE__{seq: seq, snapshot: %Snapshot{roles: roles}} = generation,
+        %RoleOverlay{system_seq: seq, role_id: role, permissions: permissions}
+      )
+      when not is_map_key(roles, role),
+      do: {:ok, index(generation, permissions)}
+
+  def overlay(%__MODULE__{}, %RoleOverlay{}), do: {:error, :forbidden}
+
+  @doc "Indexes explicit, validated grants for reads and writes."
+  @spec index(t(), %{{String.t(), Table.table_ref(), Permission.operation()} => Permission.t()}) ::
+          t()
+  def index(%__MODULE__{} = generation, permissions),
+    do: Enum.reduce(permissions, generation, &index_permission/2)
+
+  defp index_permission(
+         {{role, ref, :select},
+          %Permission{status: :ok, role: role, table: ref, operation: :select, filter: filter} =
+            permission},
+         %__MODULE__{templates: templates} = generation
+       ) do
+    template = {Permission.indexed(permission), filter}
+    %{generation | templates: Map.put(templates, {role, ref}, template)}
+  end
+
+  defp index_permission(
+         {{role, ref, op} = key,
+          %Permission{status: :ok, role: role, table: ref, operation: op} = permission},
+         %__MODULE__{write_permissions: writes, snapshot: %Snapshot{tables: tables}} = generation
+       )
+       when op in [:insert, :update, :delete] and is_map_key(tables, ref),
+       do: %{generation | write_permissions: Map.put(writes, key, permission)}
+
+  defp index_permission(_denied, generation), do: generation
+
+  @doc "Looks up an explicit operation grant, excluding backend-only permissions."
+  @spec permission(t(), String.t(), Table.table_ref(), Permission.operation()) ::
+          {:ok, Permission.t()} | {:error, :forbidden}
+  def permission(%__MODULE__{} = generation, role, ref, :select) do
+    case template(generation, role, ref, false) do
+      {:ok, {permission, _filter}} -> allowed(permission)
+      :error -> {:error, :forbidden}
+    end
+  end
+
+  def permission(%__MODULE__{write_permissions: writes}, role, ref, operation),
+    do: writes |> Map.get({role, ref, operation}) |> allowed()
+
+  defp allowed(%Permission{status: :ok, backend_only: false} = permission), do: {:ok, permission}
+  defp allowed(_missing_or_denied), do: {:error, :forbidden}
 
   @doc """
   Whether reads may rely on the connections being read-only: the instance
@@ -67,9 +125,28 @@ defmodule Authzura.Store.Generation do
   Whether `role` is the configured admin role: the one role that bypasses
   permissions. `nil` never is, and neither is any role without one configured.
   """
-  @spec admin_role?(Options.instance(), String.t() | nil) :: boolean()
+  @spec admin_role?(t() | Options.instance(), String.t() | nil) :: boolean()
+  def admin_role?(%__MODULE__{snapshot: %Snapshot{roles: roles}, config: config}, role)
+      when map_size(roles) > 0 do
+    case roles do
+      %{^role => %{name: name, system?: true}} -> admin_role?(config, name)
+      _ -> false
+    end
+  end
+
+  def admin_role?(%__MODULE__{config: %{source: {Native, _}}}, _role), do: false
+  def admin_role?(%__MODULE__{config: config}, role), do: admin_role?(config, role)
   def admin_role?(%{admin_role: role}, role) when is_binary(role), do: true
   def admin_role?(_config, _role), do: false
+
+  @doc "Returns the id of a native system role with this name."
+  @spec system_role_id(Snapshot.t(), String.t()) :: String.t() | nil
+  def system_role_id(%Snapshot{roles: roles}, name) when is_binary(name) do
+    Enum.find_value(roles, fn
+      {id, %{name: ^name, system?: true}} -> id
+      _ -> nil
+    end)
+  end
 
   @doc """
   Whether `role` may execute the function `ref`: a role granted in the
@@ -78,12 +155,12 @@ defmodule Authzura.Store.Generation do
   """
   @spec function_allowed?(t(), String.t() | nil, Snapshot.function_ref()) :: boolean()
   def function_allowed?(
-        %__MODULE__{config: config, snapshot: %Snapshot{functions: functions}},
+        %__MODULE__{snapshot: %Snapshot{functions: functions}} = generation,
         role,
         ref
       ) do
     case functions do
-      %{^ref => roles} -> admin_role?(config, role) or MapSet.member?(roles, role)
+      %{^ref => roles} -> admin_role?(generation, role) or MapSet.member?(roles, role)
       _untracked -> false
     end
   end
@@ -108,8 +185,8 @@ defmodule Authzura.Store.Generation do
   `{:error, :forbidden}`.
   """
   @spec access(t(), String.t(), Table.table_ref()) :: {:ok, access()} | {:error, :forbidden}
-  def access(%__MODULE__{config: config} = generation, role, ref) do
-    admin? = admin_role?(config, role)
+  def access(%__MODULE__{} = generation, role, ref) do
+    admin? = admin_role?(generation, role)
 
     with {:ok, template} <- template(generation, role, ref, admin?),
          {:ok, table} <- Table.fetch(generation.snapshot.tables, ref) do
@@ -125,8 +202,11 @@ defmodule Authzura.Store.Generation do
     key = {role, ref}
 
     case templates do
-      %{^key => {%Permission{}, _filter} = template} -> {:ok, template}
-      _missing -> :error
+      %{^key => {%Permission{backend_only: false, status: :ok}, _filter} = template} ->
+        {:ok, template}
+
+      _missing ->
+        :error
     end
   end
 end

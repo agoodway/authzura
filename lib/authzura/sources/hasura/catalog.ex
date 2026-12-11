@@ -12,6 +12,7 @@ defmodule Authzura.Sources.Hasura.Catalog do
 
   import Ecto.Query, only: [from: 2, lock: 2]
 
+  alias Authzura.Source
   alias Authzura.Sources.Hasura.Catalog.{Baseline, Error}
 
   @catalog_version "48"
@@ -441,5 +442,5 @@ defmodule Authzura.Sources.Hasura.Catalog do
   event. Every `hdb_catalog` read or write that carries the document uses them.
   """
   @spec quiet(keyword()) :: keyword()
-  def quiet(opts), do: [log: false, telemetry_event: nil] ++ opts
+  defdelegate quiet(opts), to: Source
 end

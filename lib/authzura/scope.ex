@@ -44,7 +44,7 @@ defmodule Authzura.Scope do
 
   import Authzura.Preload.Tree, only: [is_empty_tree: 1]
 
-  alias Authzura.{Compiler, Plan, QueryShape, SchemaFields, Session, Util}
+  alias Authzura.{Compiler, Plan, Predicate, QueryShape, SchemaFields, Session, Util}
   alias Authzura.Compiler.Aliases
   alias Authzura.Model.{Column, Permission, Relationship, Snapshot, Table}
   alias Authzura.Preload.Tree
@@ -528,13 +528,22 @@ defmodule Authzura.Scope do
     do: levels_compare_enum?(preloads, generation)
 
   defp enum_comparisons?(
-         %{table: table, permission: %Permission{filter: filter}},
+         %{table: table, permission: %Permission{} = permission},
          preloads,
          %Generation{snapshot: %Snapshot{tables: tables}} = generation
        ),
        do:
-         Compiler.compares_enum?(filter, table, tables) or
+         permission_compares_enum?(permission, table, tables) or
            levels_compare_enum?(preloads, generation)
+
+  defp permission_compares_enum?(
+         %Permission{filter: filter, fenced_filter: fenced},
+         table,
+         tables
+       ),
+       do:
+         Compiler.compares_enum?(filter, table, tables) or
+           Compiler.compares_enum?(fenced, table, tables)
 
   defp levels_compare_enum?(nil, _generation), do: false
 
@@ -542,7 +551,7 @@ defmodule Authzura.Scope do
     do:
       Enum.any?(nodes, fn %{
                             table: table,
-                            template: {_permission, filter},
+                            template: {permission, _filter},
                             key_columns: keys,
                             children: children
                           } ->
@@ -550,7 +559,7 @@ defmodule Authzura.Scope do
           keys,
           &match?(%Column{base_kind: :enum, type_schema: schema} when is_binary(schema), &1)
         ) or
-          Compiler.compares_enum?(filter, table, tables) or
+          permission_compares_enum?(permission, table, tables) or
           levels_compare_enum?(children, generation)
       end)
 
@@ -672,7 +681,7 @@ defmodule Authzura.Scope do
   defp filter(
          query,
          binding,
-         %{table: table, permission: %Permission{filter: ast}},
+         %{table: table, permission: %Permission{filter: ast} = permission},
          {session, %Generation{snapshot: %Snapshot{tables: tables}, config: %{adapter: adapter}}},
          input,
          %{pushdown: pushdown} = bounds
@@ -680,7 +689,8 @@ defmodule Authzura.Scope do
     ctx = %{Compiler.root_ctx(table, tables, session, adapter, :permission) | binding: binding}
 
     with {:ok, %{condition: condition} = lifted} <-
-           Compiler.lift_public(ast, ctx, lift_budget(query, input, bounds)) do
+           Compiler.lift_public(ast, ctx, lift_budget(query, input, bounds)),
+         {:ok, condition} <- Predicate.compose(permission, :filter, condition, ctx) do
       query = Compiler.apply_joins(query, lifted)
       options = %{pushdown: pushdown, estimate?: match?(%{joins: [_ | _]}, lifted)}
       {:ok, gated(query, condition, input, options)}
@@ -720,16 +730,13 @@ defmodule Authzura.Scope do
 
   # Only complete lifts on fenced execute reads get the estimate; the CASE stays.
   defp fence_for(permission, input, true),
-    do: permission |> fence(input) |> estimated()
+    do: permission |> Predicate.fence(input) |> estimated()
 
-  defp fence_for(permission, input, false), do: fence(permission, input)
+  defp fence_for(permission, input, false), do: Predicate.fence(permission, input)
 
   # Twenty identical elements adjust the planner estimate without changing truth.
   @estimate_fragment "(?)::int = ANY('{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1}'::int[])"
   defp estimated(fence), do: dynamic(fragment(@estimate_fragment, ^fence))
-
-  defp fence(permission, input),
-    do: dynamic(fragment("CASE WHEN ? THEN ? ELSE false END", ^permission, ^input))
 
   # The caller's limit or offset value. Literals were checked by `QueryShape`;
   # a pinned `^n` is checked here, whether or not a permission cap applies.

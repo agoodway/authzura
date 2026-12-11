@@ -7,7 +7,8 @@ defmodule Authzura.Options do
   """
 
   alias Authzura.Adapters.Postgres
-  alias Authzura.Sources.Hasura
+  alias Authzura.FilterRules
+  alias Authzura.Sources.{Hasura, Native}
 
   @instance NimbleOptions.new!(
               name: [
@@ -25,6 +26,31 @@ defmodule Authzura.Options do
                 default: {Hasura, []},
                 doc:
                   "The `Authzura.Source` and its options. The source's `:repo` defaults to the instance `:repo`."
+              ],
+              assignments: [
+                type: {:in, [:table, :claims]},
+                doc:
+                  "Resolve roles from native assignments (`:table`, the native default) or verified claims (`:claims`, the Hasura default)."
+              ],
+              tenant_session_variables: [
+                type: {:list, :string},
+                default: [],
+                doc: "Session variables a native tenant filter or check may reference."
+              ],
+              max_tenant_roles: [
+                type: :pos_integer,
+                default: 10_000,
+                doc: "Maximum tenant roles cached by this instance."
+              ],
+              max_role_loads: [
+                type: :pos_integer,
+                default: 8,
+                doc: "Maximum simultaneous tenant role loads."
+              ],
+              role_load_timeout: [
+                type: :pos_integer,
+                default: 5_000,
+                doc: "Timeout in milliseconds for a tenant role load."
               ],
               adapter: [
                 type: :atom,
@@ -145,6 +171,7 @@ defmodule Authzura.Options do
   # Test hooks: they remove the one-snapshot guarantee of preloads, so they
   # exist only in a build configured with `config :authzura, :test_hooks, true`.
   @hook_schema [
+    after_view: [type: {:fun, 0}, doc: false],
     between_levels: [type: {:fun, 0}, doc: false],
     isolation: [
       type: {:in, [:repeatable_read, :read_committed]},
@@ -226,6 +253,11 @@ defmodule Authzura.Options do
           name: atom(),
           repo: module(),
           source: {module(), keyword()},
+          assignments: :table | :claims,
+          tenant_session_variables: [String.t()],
+          max_tenant_roles: pos_integer(),
+          max_role_loads: pos_integer(),
+          role_load_timeout: pos_integer(),
           adapter: module(),
           default_prefix: String.t(),
           admin_role: String.t() | nil,
@@ -246,7 +278,35 @@ defmodule Authzura.Options do
   #{NimbleOptions.docs(@instance)}
   """
   @spec instance!(keyword()) :: instance()
-  def instance!(opts), do: opts |> NimbleOptions.validate!(@instance) |> Map.new() |> checked!()
+  def instance!(opts), do: instance!(opts, @test_hooks)
+
+  @doc false
+  @spec instance!(keyword(), boolean()) :: instance()
+  def instance!(opts, test_hooks?) do
+    opts
+    |> NimbleOptions.validate!(@instance)
+    |> Map.new()
+    |> checked!()
+    |> assignment_options!(test_hooks?)
+  end
+
+  defp assignment_options!(%{source: {Native, _}, max_staleness: :infinity}, false),
+    do:
+      raise(NimbleOptions.ValidationError,
+        key: :max_staleness,
+        message: "native permissions require a finite max_staleness"
+      )
+
+  defp assignment_options!(
+         %{source: {source, _}, tenant_session_variables: names} = config,
+         _hooks
+       ) do
+    default = if source == Native, do: :table, else: :claims
+
+    config
+    |> Map.put_new(:assignments, default)
+    |> Map.put(:tenant_session_variables, Enum.map(names, &FilterRules.session_name/1))
+  end
 
   # `read_only: :connection` relies on the polls to notice when the
   # connections stop being read-only, so it needs them, and a bound on how

@@ -14,9 +14,10 @@ defmodule Authzura.ReadmeExamplesTest do
   use Authzura.CommittedCase
 
   alias Authzura.{HasuraFixture, Options}
+  alias Authzura.Native.Migration.Runner
   alias Authzura.Test.Schemas.Article
 
-  @guides ~w(configuration querying security compatibility metadata-apply metadata-migrations)
+  @guides ~w(configuration querying security compatibility metadata-apply metadata-migrations native)
   @guide_paths Enum.map(@guides, &"docs/guides/#{&1}.md")
   @configuration File.read!("docs/guides/configuration.md")
   @documents Enum.map(["README.md" | @guide_paths], &File.read!/1)
@@ -25,6 +26,7 @@ defmodule Authzura.ReadmeExamplesTest do
   @handler Authzura.ReadmeExamples.Telemetry
 
   @names [
+    {"MyApp.Native", "Authzura.NativeExamples"},
     {"MyApp.Repo", "Authzura.Test.Repo"},
     {"MyApp.Authz", inspect(@instance)},
     {"MyApp.Article", "Authzura.Test.Schemas.Article"},
@@ -131,10 +133,22 @@ defmodule Authzura.ReadmeExamplesTest do
     @blocks
     |> Enum.reject(&static?/1)
     |> Enum.reduce(binding, fn block, binding ->
-      {_result, binding} = block |> substitute() |> Code.eval_string(binding)
+      {result, binding} = block |> substitute() |> Code.eval_string(binding)
+      setup_native(block, result)
       binding
     end)
   end
+
+  defp setup_native("policy_steps = " <> _, steps) do
+    assert {:ok, :ok} = Repo.transaction(fn -> Runner.run(Repo, steps, :up) end)
+  end
+
+  defp setup_native("native_child = " <> _, {Authzura, opts} = child) do
+    start_supervised!(child)
+    assert :ok = Authzura.reload(opts[:name])
+  end
+
+  defp setup_native(_, _), do: :ok
 
   test "every example is either run here or a known static one" do
     assert Enum.count(@blocks) > Enum.count(@static)
@@ -187,6 +201,7 @@ defmodule Authzura.ReadmeExamplesTest do
     secret = String.duplicate("k", 32)
     binding = run_blocks(token: signed_token(secret), secret: secret)
 
+    assert [%{"id" => 2, "title" => "two"}] = binding[:native_rows]
     assert %Authzura.Session{role: "user"} = binding[:session]
     assert binding[:session].vars["x-hasura-org-id"] == "1"
 

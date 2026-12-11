@@ -36,6 +36,13 @@ defmodule Authzura.Store do
   therefore publishes a generation that is already stale. That is safe, since
   reads fail closed until the next poll confirms it.
 
+  ## Tenant roles
+
+  Native instances own the ETS cache and a linked supervisor for cold
+  loads. The Store serializes publication with system changes and polls.
+  A new generation invalidates all derived roles. On a failed system
+  check we still check roles, without extending the system's freshness.
+
   ## Status
 
   `status/1` and `diagnostics/1` never call the process either, so they
@@ -55,7 +62,8 @@ defmodule Authzura.Store do
 
   alias Authzura.Model.{Diagnostic, Permission, Snapshot}
   alias Authzura.{Options, Telemetry, Validator}
-  alias Authzura.Store.Generation
+  alias Authzura.Sources.Native
+  alias Authzura.Store.{Freshness, Generation, RoleCache}
 
   require Logger
 
@@ -124,6 +132,16 @@ defmodule Authzura.Store do
          do: {:ok, diagnostics}
   end
 
+  @doc "Published source configuration, including the resolved source repo."
+  @spec source_config(atom()) ::
+          {:ok, %{source: module(), opts: keyword(), assignments: atom()}} | {:error, :not_ready}
+  def source_config(instance) do
+    with {:ok, %Generation{config: config}} <- live(instance) do
+      {source, opts} = source(config)
+      {:ok, %{source: source, opts: opts, assignments: config.assignments}}
+    end
+  end
+
   # Reading.
 
   defp key(instance), do: {__MODULE__, instance}
@@ -146,14 +164,14 @@ defmodule Authzura.Store do
 
   defp owned(%Generation{instance: instance, owner: owner, incarnation: incarnation}) do
     case registered(instance) do
-      {:ok, {^owner, ^incarnation}} -> :ok
+      {:ok, {^owner, ^incarnation, _source}} -> :ok
       _other -> {:error, :not_ready}
     end
   end
 
   # The incarnation registered by a Store that is still alive.
   defp registered(instance) do
-    with {owner, _incarnation} = registration <-
+    with {owner, _incarnation, _source} = registration <-
            :persistent_term.get(incarnation_key(instance), nil),
          true <- Process.alive?(owner) do
       {:ok, registration}
@@ -162,9 +180,15 @@ defmodule Authzura.Store do
     end
   end
 
+  @doc false
+  @spec registered_source(atom()) :: {:ok, module()} | :error
+  def registered_source(instance) do
+    with {:ok, {_, _, source}} <- registered(instance), do: {:ok, source}
+  end
+
   # Only the live incarnation's observations count; a dead one's are hidden.
   defp observations(instance) do
-    with {:ok, {_owner, incarnation}} <- registered(instance),
+    with {:ok, {_owner, incarnation, _source}} <- registered(instance),
          {^incarnation, observed, error} <- :persistent_term.get(status_key(instance), nil) do
       %{observed_version: observed, last_error: error}
     else
@@ -172,18 +196,11 @@ defmodule Authzura.Store do
     end
   end
 
-  defp fresh(%Generation{config: %{max_staleness: :infinity}} = generation), do: {:ok, generation}
-
-  defp fresh(
-         %Generation{config: %{max_staleness: max, clock: clock}, freshness: ref} = generation
-       ) do
-    within(now(clock) - :atomics.get(ref, 1) <= max, generation)
+  defp fresh(%Generation{config: config, freshness: ref} = generation) do
+    if Freshness.fresh?(config, :atomics.get(ref, 1)),
+      do: {:ok, generation},
+      else: {:error, :stale_permissions}
   end
-
-  defp within(true, generation), do: {:ok, generation}
-  defp within(false, _generation), do: {:error, :stale_permissions}
-
-  defp now(clock), do: clock.(:millisecond)
 
   # Lifecycle.
 
@@ -195,10 +212,12 @@ defmodule Authzura.Store do
     :persistent_term.erase(key(instance))
     :persistent_term.erase(status_key(instance))
     incarnation = make_ref()
-    :persistent_term.put(incarnation_key(instance), {self(), incarnation})
+    {source, _opts} = config.source
+    :persistent_term.put(incarnation_key(instance), {self(), incarnation, source})
 
     state = %{
       config: config,
+      role_cache: new_role_cache(config),
       instance: instance,
       incarnation: incarnation,
       seq: 0,
@@ -206,12 +225,21 @@ defmodule Authzura.Store do
       observed_version: nil,
       version_cache: nil,
       last_error: nil,
-      backoff: backoff(backoff),
+      backoff: Freshness.backoff(backoff),
       retry: nil
     }
 
     {:ok, state, {:continue, :load}}
   end
+
+  defp new_role_cache(%{source: {Native, _}} = config), do: RoleCache.new(config)
+  defp new_role_cache(_config), do: nil
+
+  defp role_table(nil), do: nil
+  defp role_table(%{table: table}), do: table
+
+  defp clear_roles(%{role_cache: nil} = state), do: state
+  defp clear_roles(state), do: RoleCache.clear(state)
 
   # Every step that may load hibernates afterwards: a load builds the
   # snapshot on this process's heap before publishing it, and the state
@@ -232,7 +260,11 @@ defmodule Authzura.Store do
     {:noreply, state, :hibernate}
   end
 
-  def handle_info(_message, state), do: {:noreply, state}
+  def handle_info({:EXIT, pid, _reason}, %{role_cache: %{supervisor: pid}} = state),
+    do: {:stop, :role_supervisor_down, state}
+
+  def handle_info(_message, %{role_cache: nil} = state), do: {:noreply, state}
+  def handle_info(message, state), do: {:noreply, RoleCache.handle_info(state, message)}
 
   @impl true
   def handle_call(:poll, _from, state) do
@@ -240,11 +272,28 @@ defmodule Authzura.Store do
     {:reply, :ok, state, :hibernate}
   end
 
+  def handle_call({:role, id, seq, deadline}, from, %{role_cache: %{}} = state),
+    do: {:noreply, RoleCache.request(state, id, seq, deadline, from)}
+
   # An explicit reload always loads, and its outcome restarts any backoff.
   def handle_call(:reload, _from, state) do
     {result, state} = load(state)
+    state = if result == :ok, do: state, else: clear_roles(state)
     {:reply, result, %{state | retry: nil}, :hibernate}
   end
+
+  # Cache requests and task replies may contain tenant ids or whole predicates.
+  # OTP includes these messages and the Store state in abnormal exit reports.
+  @impl true
+  def format_status(%{state: %{config: %{source: {Native, _}}} = state} = status) do
+    Map.new(status, fn
+      {:state, _} -> {:state, Map.take(state, [:instance, :seq])}
+      {:log, _} -> {:log, []}
+      {key, _} -> {key, :redacted}
+    end)
+  end
+
+  def format_status(status), do: status
 
   # A brutal kill or a shutdown timeout skips this, leaving the keys until the
   # next Store with this name starts and erases them in `init/1`. Until then
@@ -259,18 +308,15 @@ defmodule Authzura.Store do
 
   # Loading.
 
-  defp backoff({initial, max}), do: %{initial: initial, max: max, delay: initial}
-  defp backoff(delay), do: backoff({delay, delay})
-
   # Only the startup path schedules retries, so there is one retry chain.
   defp startup_load(state) do
     case load(state) do
       {:ok, state} ->
         state
 
-      {{:error, _reason}, %{backoff: %{delay: delay, max: ceiling} = backoff} = state} ->
+      {{:error, _reason}, %{backoff: %{delay: delay} = backoff} = state} ->
         Process.send_after(self(), :load, delay)
-        %{state | backoff: %{backoff | delay: (delay * 2) |> max(1) |> min(ceiling)}}
+        %{state | backoff: Freshness.advance(backoff)}
     end
   end
 
@@ -279,7 +325,7 @@ defmodule Authzura.Store do
            state
        ) do
     state = %{state | seq: seq + 1}
-    started_at = now(clock)
+    started_at = Freshness.now(clock)
 
     case run_load(state) do
       {:ok, %Snapshot{} = snapshot} ->
@@ -360,9 +406,17 @@ defmodule Authzura.Store do
   end
 
   # The instance repo is the data repo; the source's repo defaults to it.
-  defp source(%{source: {source, opts}, repo: repo, adapter: adapter}) do
-    {source,
-     opts |> Keyword.merge(data_repo: repo, adapter: adapter) |> Keyword.put_new(:repo, repo)}
+  defp source(%{source: {source, opts}, repo: repo, adapter: adapter} = config) do
+    opts =
+      opts |> Keyword.merge(data_repo: repo, adapter: adapter) |> Keyword.put_new(:repo, repo)
+
+    case source do
+      Native ->
+        {Native, Keyword.put(opts, :tenant_session_variables, config.tenant_session_variables)}
+
+      _ ->
+        {source, opts}
+    end
   end
 
   # A raising, throwing or exiting source is a failed load, never a crashed Store.
@@ -395,13 +449,14 @@ defmodule Authzura.Store do
       seq: seq,
       version: version,
       snapshot: snapshot,
-      templates: templates(snapshot),
+      templates: %{},
+      role_cache: role_table(state.role_cache),
       admin: admin(snapshot, config),
       config: config,
       freshness: freshness
     }
 
-    put(state, generation)
+    put(state, Generation.index(generation, snapshot.permissions))
   end
 
   defp put(%{active: %{seq: active}} = state, %Generation{seq: seq}) when seq <= active,
@@ -421,16 +476,15 @@ defmodule Authzura.Store do
 
     %{state | active: active, backoff: %{backoff | delay: initial}}
     |> remember(version, nil)
+    |> clear_roles()
   end
 
   defp became_ready(%{active: nil} = state), do: schedule_poll(state)
   defp became_ready(_state), do: :ok
 
-  defp templates(%Snapshot{permissions: permissions}) do
-    for {{role, table, :select}, %Permission{status: :ok, filter: filter} = permission} <-
-          permissions,
-        into: %{},
-        do: {{role, table}, {Permission.indexed(permission), filter}}
+  defp admin(%Snapshot{} = snapshot, %{source: {Native, _}, admin_role: name})
+       when is_binary(name) do
+    admin(snapshot, %{admin_role: Generation.system_role_id(snapshot, name)})
   end
 
   defp admin(%Snapshot{tables: tables}, %{admin_role: role}) when is_binary(role) do
@@ -462,15 +516,23 @@ defmodule Authzura.Store do
 
   defp poll_once(%{active: nil} = state), do: load(state)
 
-  defp poll_once(
+  defp poll_once(%{config: %{clock: clock}} = state) do
+    checked_at = Freshness.now(clock)
+    {result, state} = poll_system(state, checked_at)
+    {result, poll_roles(state, checked_at)}
+  end
+
+  defp poll_roles(%{role_cache: nil} = state, _checked_at), do: state
+  defp poll_roles(state, checked_at), do: RoleCache.poll(state, checked_at)
+
+  defp poll_system(
          %{
            active: %{version: version, freshness: freshness},
-           config: %{clock: clock},
            last_error: last_error,
            observed_version: observed_version
-         } = state
+         } = state,
+         checked_at
        ) do
-    checked_at = now(clock)
     _verified = verify_read_only(state)
 
     case check_version(state) do
@@ -491,32 +553,24 @@ defmodule Authzura.Store do
 
   # A version whose load failed is retried only once its backoff delay has
   # passed. The poll renews nothing meanwhile, so reads still go stale.
-  defp reload(%{observed_version: observed, retry: %{version: observed, at: at}} = state, now)
-       when now < at,
-       do: {{:error, :reload_backoff}, state}
-
-  defp reload(state, now) do
-    case load(state) do
-      {:ok, state} -> {:ok, %{state | retry: nil}}
-      {error, state} -> {error, retry_later(state, now)}
+  defp reload(%{observed_version: observed, retry: retry} = state, now) do
+    if Freshness.waiting?(retry, observed, now) do
+      {{:error, :reload_backoff}, state}
+    else
+      retry_load(state, now)
     end
   end
 
-  defp retry_later(
-         %{
-           observed_version: observed,
-           retry: %{version: observed, delay: delay},
-           backoff: %{max: ceiling}
-         } = state,
-         now
-       ),
-       do: retry_at(state, now, min(delay * 2, ceiling))
+  defp retry_load(state, now) do
+    case load(state) do
+      {:ok, state} ->
+        {:ok, %{state | retry: nil}}
 
-  defp retry_later(%{backoff: %{initial: initial, max: ceiling}} = state, now),
-    do: retry_at(state, now, min(initial, ceiling))
-
-  defp retry_at(%{observed_version: observed} = state, now, delay),
-    do: %{state | retry: %{version: observed, at: now + delay, delay: delay}}
+      {error, state} ->
+        retry = Freshness.retry(state.backoff, state.retry, state.observed_version, now)
+        {error, %{state | retry: retry}}
+    end
+  end
 
   defp log_version_failure(%{last_error: kind}, kind, _reason), do: :ok
 

@@ -4,8 +4,7 @@ defmodule Authzura.Parity.Fixture do
   the real Hasura.
 
     * `migrate!/1` runs the fixture migrations of `priv/test_migrations`,
-      every one except `create_hdb_catalog`: real Hasura owns
-      `hdb_catalog`.
+      excluding the native schema and the catalog owned by real Hasura.
     * `seed!/1` truncates the fixture tables (never the catalog) and commits
       the rows below.
     * `metadata/0` is the fixture's relationships
@@ -19,7 +18,7 @@ defmodule Authzura.Parity.Fixture do
   alias Ecto.Migrator
 
   @migrations "priv/test_migrations"
-  @hasura_owned "create_hdb_catalog"
+  @excluded_migrations ~w(create_hdb_catalog install_authzura_native_schema)
   @migration_namespace Authzura.Test.Repo.Migrations
 
   @organizations {"public", "organizations"}
@@ -126,14 +125,14 @@ defmodule Authzura.Parity.Fixture do
   @spec article_columns() :: [String.t()]
   def article_columns, do: @article_columns
 
-  @doc "Runs every fixture migration except the Hasura-owned catalog one."
+  @doc "Runs the fixture migrations without either policy schema."
   @spec migrate!(module()) :: [integer()]
   def migrate!(repo) do
     path = Application.app_dir(:authzura, @migrations)
 
     pending =
       for {:down, version, name} <- Migrator.migrations(repo, [path]),
-          name != @hasura_owned,
+          name not in @excluded_migrations,
           do: {version, migration_module(path, version, name)}
 
     Migrator.run(repo, pending, :up, all: true, log: false)
@@ -142,7 +141,7 @@ defmodule Authzura.Parity.Fixture do
   @doc "Replaces every fixture row with the parity seed rows, committed."
   @spec seed!(module()) :: :ok
   def seed!(repo) do
-    :ok = FixtureSchema.truncate(repo, hasura_catalog: false)
+    :ok = FixtureSchema.truncate(repo, hasura_catalog: false, native: false)
     Enum.each(@seeds, &repo.query!/1)
   end
 

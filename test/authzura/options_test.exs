@@ -2,6 +2,7 @@ defmodule Authzura.OptionsTest do
   use ExUnit.Case, async: true
 
   alias Authzura.Options
+  alias Authzura.Sources.{Hasura, Native}
   alias Authzura.Test.Repo
 
   # The fast paths for `[]` and `[instance: name]` must give exactly what
@@ -85,6 +86,53 @@ defmodule Authzura.OptionsTest do
     assert_raise NimbleOptions.ValidationError, fn -> Options.call!(instance: "x") end
     assert_raise NimbleOptions.ValidationError, fn -> Options.call!(bogus: 1) end
     assert_raise NimbleOptions.ValidationError, fn -> Options.call!(instance: Foo, bogus: 1) end
+  end
+
+  describe "native source options" do
+    test "assignment mode follows the source and tenant loading is bounded" do
+      assert %{assignments: :claims, source: {Hasura, []}} = Options.instance!(repo: Repo)
+
+      assert %{
+               assignments: :table,
+               tenant_session_variables: [],
+               max_tenant_roles: 10_000,
+               max_role_loads: 8,
+               role_load_timeout: 5_000
+             } =
+               Options.instance!(repo: Repo, source: {Native, []})
+
+      assert %{
+               assignments: :claims,
+               tenant_session_variables: ["x-hasura-user-id", "x-hasura-org-id", "x-hasura-id"]
+             } =
+               Options.instance!(
+                 repo: Repo,
+                 source: {Native, []},
+                 assignments: :claims,
+                 tenant_session_variables: ["X-Authzura-User-ID", "X-Hasura-Org-ID", "id"]
+               )
+    end
+
+    test "infinite staleness is allowed only with test hooks for native" do
+      opts = [repo: Repo, source: {Native, []}, max_staleness: :infinity]
+
+      assert_raise NimbleOptions.ValidationError, ~r/max_staleness/, fn ->
+        Options.instance!(opts, false)
+      end
+
+      assert Options.instance!(opts, true).max_staleness == :infinity
+
+      assert Options.instance!([repo: Repo, max_staleness: :infinity], false).max_staleness ==
+               :infinity
+    end
+
+    test "tenant load options require positive integers" do
+      for key <- [:max_tenant_roles, :max_role_loads, :role_load_timeout] do
+        assert_raise NimbleOptions.ValidationError, fn ->
+          Options.instance!([{key, 0}, repo: Repo, source: {Native, []}])
+        end
+      end
+    end
   end
 
   defp reductions(opts) do

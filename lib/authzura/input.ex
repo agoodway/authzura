@@ -82,25 +82,19 @@ defmodule Authzura.Input do
 
   import Authzura.Util, only: [is_plain_map: 1]
 
-  alias Authzura.{AST, Compiler, Plan, Scope, Session, Telemetry, Util}
+  alias Authzura.{AST, Compiler, FilterRules, Plan, Scope, Session, Telemetry, Util}
   alias Authzura.Model.{Permission, Snapshot, Table}
   alias Authzura.Store.Generation
   alias Ecto.{Query, Queryable}
 
   @root :authzura_input
 
-  @limits %{binding_depth: 0, syntactic_depth: 8, nodes: 100}
-
   @preload_limits %{depth: 2, nodes: 8}
 
   @max_bigint 9_223_372_036_854_775_807
 
   # Caps on list-valued input (see the moduledoc).
-  @max_list 10_000
   @max_order_by 32
-  @list_ops [:in, :nin, :has_keys_any, :has_keys_all]
-  @max_patterns 16
-  @pattern_ops AST.pattern_ops()
 
   @keys %{
     columns: :columns,
@@ -139,7 +133,7 @@ defmodule Authzura.Input do
   @spec build(Queryable.t(), Session.t(), term(), Generation.t(), keyword()) ::
           {:ok, Plan.t()} | {:error, reason()}
   def build(queryable, %Session{role: role} = session, input, %Generation{} = generation, opts) do
-    metadata = %{instance: opts[:instance], role: role}
+    metadata = %{instance: opts[:instance], role: Telemetry.role(generation, role)}
 
     Telemetry.span(
       :input,
@@ -426,7 +420,7 @@ defmodule Authzura.Input do
       table: table,
       tables: tables,
       adapter: adapter,
-      limits: @limits,
+      limits: FilterRules.input_limits(),
       source_opts: source_opts
     }
 
@@ -438,6 +432,8 @@ defmodule Authzura.Input do
 
   # A name the role cannot see is reported as a forbidden column, with the
   # request's other forbidden columns, before any other parse error.
+  defp parse_errors([{_, {:too_many, :list}}]), do: {:error, {:invalid_input, {:too_many, :list}}}
+
   defp parse_errors(errors) do
     case for({_path, {:unknown_field, name}} <- errors, do: name) do
       [] -> {:error, {:invalid_input, errors}}
@@ -451,26 +447,12 @@ defmodule Authzura.Input do
     cond do
       MapSet.size(AST.session_refs(ast)) > 0 -> invalid(:session_reference)
       AST.binding_depth(ast) > 0 -> invalid(:relationship_in_input)
-      AST.syntactic_depth(ast) > @limits.syntactic_depth -> invalid(:too_deep)
-      AST.node_count(ast) > @limits.nodes -> invalid(:too_large)
-      long_list?(ast) -> {:error, {:invalid_input, {:too_many, :list}}}
-      patterns(ast) > @max_patterns -> {:error, {:invalid_input, {:too_many, :patterns}}}
+      AST.syntactic_depth(ast) > FilterRules.input_limits().syntactic_depth -> invalid(:too_deep)
+      AST.node_count(ast) > FilterRules.input_limits().nodes -> invalid(:too_large)
+      FilterRules.long_list?(ast) -> {:error, {:invalid_input, {:too_many, :list}}}
+      FilterRules.too_many_patterns?(ast) -> {:error, {:invalid_input, {:too_many, :patterns}}}
       true -> {:ok, ast}
     end
-  end
-
-  defp patterns(ast), do: ast |> AST.comparisons() |> Enum.count(&pattern?/1)
-
-  defp pattern?({:compare, _column, op, _value}), do: op in @pattern_ops
-
-  defp long_list?(ast) do
-    Enum.any?(AST.comparisons(ast), fn
-      {:compare, _column, op, {:literal, list}} when op in @list_ops and is_list(list) ->
-        length(list) > @max_list
-
-      _comparison ->
-        false
-    end)
   end
 
   defp invalid(reason), do: {:error, {:invalid_input, [{[], reason}]}}

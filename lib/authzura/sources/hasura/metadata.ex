@@ -58,11 +58,10 @@ defmodule Authzura.Sources.Hasura.Metadata do
   permission is denied.
   """
 
+  alias Authzura.FilterRules
   alias Authzura.Model.{Diagnostic, Permission, Relationship, Snapshot, Table}
   alias Authzura.Sources.Hasura.BoolExp
-  alias Authzura.Util
 
-  @max_pairs 8
   @relationship_sections [{"object_relationships", :object}, {"array_relationships", :array}]
   @operations [
     {"select_permissions", :select},
@@ -76,13 +75,6 @@ defmodule Authzura.Sources.Hasura.Metadata do
     update: [:filter, :optional_check, :presets, :write_columns, :backend_only, :validate_input],
     delete: [:filter, :backend_only, :validate_input]
   }
-  @root_fields %{
-    "select" => :select,
-    "select_by_pk" => :select_by_pk,
-    "select_aggregate" => :select_aggregate
-  }
-  @limits %{binding_depth: 15, syntactic_depth: 32, nodes: 1000}
-
   @doc "The permission sections of a table entry and the operation each grants."
   @spec operations() :: [{String.t(), Permission.operation()}]
   def operations, do: @operations
@@ -108,7 +100,7 @@ defmodule Authzura.Sources.Hasura.Metadata do
   # The bounds every permission filter is parsed under, shared with test
   # fixtures so they parse exactly as a load does.
   @spec permission_limits() :: BoolExp.limits()
-  def permission_limits, do: @limits
+  defdelegate permission_limits(), to: FilterRules
 
   @doc """
   Returns the `kind` of the source named `source_name`. A source without a
@@ -355,7 +347,7 @@ defmodule Authzura.Sources.Hasura.Metadata do
        when is_binary(name) and is_map(using) do
     with :ok <- unique_name(name, counts, table),
          {:ok, target, mapping} <- definition(using, kind, table, tables, fks),
-         :ok <- check_mapping(mapping, table, Map.fetch!(tables, target)) do
+         :ok <- Relationship.check_mapping(mapping, table, Map.fetch!(tables, target)) do
       {:ok, %Relationship{name: name, kind: kind, target: target, mapping: mapping}}
     else
       {:error, reason} -> {:error, [name], reason}
@@ -461,18 +453,6 @@ defmodule Authzura.Sources.Hasura.Metadata do
   defp single_fk([fk]), do: {:ok, fk}
   defp single_fk([]), do: {:error, :no_foreign_key}
   defp single_fk([_ | _]), do: {:error, :ambiguous_foreign_key}
-
-  defp check_mapping(mapping, _table, _target) when length(mapping) > @max_pairs,
-    do: {:error, {:too_many_column_pairs, length(mapping)}}
-
-  defp check_mapping(mapping, table, target) do
-    Util.first_error(mapping, fn {local, remote} ->
-      with :ok <- column_present(table, local), do: column_present(target, remote)
-    end)
-  end
-
-  defp column_present(%Table{columns: columns}, column) when is_map_key(columns, column), do: :ok
-  defp column_present(table, column), do: {:error, {:unknown_column, Table.ref(table), column}}
 
   # Permissions.
 
@@ -699,7 +679,7 @@ defmodule Authzura.Sources.Hasura.Metadata do
     do: boolean(spec, "backend_only", :backend_only, :invalid_backend_only)
 
   defp field(:root_fields, spec, _table, _ctx),
-    do: spec |> Map.get("query_root_fields") |> root_fields()
+    do: spec |> Map.get("query_root_fields") |> Permission.root_fields()
 
   # The grant itself is ignored (see the moduledoc); only its shape is checked.
   defp field(:computed_fields, spec, _table, _ctx) do
@@ -727,7 +707,7 @@ defmodule Authzura.Sources.Hasura.Metadata do
       table: table,
       tables: tables,
       adapter: adapter,
-      limits: @limits,
+      limits: permission_limits(),
       unsupported: unsupported
     }
 
@@ -743,14 +723,7 @@ defmodule Authzura.Sources.Hasura.Metadata do
   defp columns("*", %Table{columns: columns}),
     do: {:ok, columns: columns |> Map.keys() |> Enum.sort()}
 
-  defp columns(names, %Table{columns: columns}) when is_list(names) do
-    case Enum.reject(names, &(is_binary(&1) and is_map_key(columns, &1))) do
-      [] -> {:ok, columns: Enum.uniq(names)}
-      unknown -> {:error, Enum.map(unknown, &{["columns"], {:unknown_column, &1}})}
-    end
-  end
-
-  defp columns(names, _table), do: {:error, [{["columns"], {:invalid_columns, names}}]}
+  defp columns(names, table), do: Permission.columns(names, table)
 
   defp boolean(spec, key, field, invalid) do
     case Map.get(spec, key, false) do
@@ -758,17 +731,6 @@ defmodule Authzura.Sources.Hasura.Metadata do
       value -> {:error, [{[key], {invalid, value}}]}
     end
   end
-
-  defp root_fields(nil), do: {:ok, root_fields: :all}
-
-  defp root_fields(names) when is_list(names) do
-    case Enum.reject(names, &is_map_key(@root_fields, &1)) do
-      [] -> {:ok, root_fields: names |> Enum.map(&Map.fetch!(@root_fields, &1)) |> Enum.uniq()}
-      unknown -> {:error, Enum.map(unknown, &{["query_root_fields"], {:invalid_root_field, &1}})}
-    end
-  end
-
-  defp root_fields(names), do: {:error, [{["query_root_fields"], {:invalid_root_field, names}}]}
 
   defp presets(set, %Table{columns: columns}, %{adapter: adapter}) when is_map(set) do
     {presets, errors} =

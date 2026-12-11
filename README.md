@@ -4,15 +4,16 @@
 [![Hex Docs](https://img.shields.io/badge/hex-docs-blue.svg)](https://hexdocs.pm/authzura)
 [![License](https://img.shields.io/hexpm/l/authzura.svg)](https://github.com/agoodway/authzura/blob/main/LICENSE)
 
-> Hasura v2 select permissions, enforced on your Ecto reads.
+> Enforce PostgreSQL permissions on Ecto queries.
 
-Authzura reads the permission metadata of a Hasura v2 project from
-`hdb_catalog` and applies it to your Ecto queries: row filters, columns,
-limits, root fields and relationship preloads. It is read-only and deny by
-default: anything it cannot enforce is refused, never approximated. There are
-no migrations: at runtime Authzura only reads Hasura's metadata and never
-writes to your database. The optional `mix authzura.metadata.apply` task is the
-one writer, and you run it yourself.
+Authzura applies row filters, column lists, limits, root fields and
+relationship permissions to Ecto reads. It also compiles write scopes.
+Anything it cannot enforce is denied.
+
+The default Hasura v2 source reads existing metadata from `hdb_catalog`
+and adds no schema. The [native source](docs/guides/native.md) installs
+the `authzura` schema for system policy, tenant-defined roles, per-request
+role assignments and audit history.
 
 ## Installation
 
@@ -129,8 +130,8 @@ mix test
 mix quality
 ```
 
-The test database is built from `priv/test_migrations` by `mix test`; Authzura
-adds no tables to your application. Every Elixir example in this README and
+The test database is built from `priv/test_migrations` by `mix test`.
+Every Elixir example in this README and
 the guides is run by `test/readme_examples_test.exs`.
 
 The PgRest examples run by default using the pinned GitHub test dependency;

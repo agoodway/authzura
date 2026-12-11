@@ -40,7 +40,7 @@ defmodule Authzura.Sources.Hasura do
   @behaviour Authzura.Source
 
   alias Authzura.Adapters.Postgres
-  alias Authzura.AST
+  alias Authzura.{AST, Source}
   alias Authzura.Model.{Diagnostic, Snapshot}
   alias Authzura.Sources.Hasura.{BoolExp, Catalog, Metadata}
   alias Authzura.Validator
@@ -95,8 +95,6 @@ defmodule Authzura.Sources.Hasura do
 
   @resource_version_sql "SELECT id, resource_version, md5(metadata::text) FROM hdb_catalog.hdb_metadata"
 
-  @isolation "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
-
   @default_source "default"
 
   @typedoc "`resource_version` and the `md5` of the metadata document."
@@ -117,7 +115,16 @@ defmodule Authzura.Sources.Hasura do
   @doc "Loads a coherent snapshot. See the moduledoc."
   @impl true
   @spec load(keyword()) :: {:ok, Snapshot.t()} | {:error, term()}
-  def load(opts), do: opts |> config() |> attempt(0)
+  def load(opts) do
+    cfg = config(opts)
+
+    with {:ok, loaded} <-
+           Source.consistent(cfg, fn -> read_metadata(cfg.repo) end, &read_data(cfg, &1), fn ->
+             current_version(cfg)
+           end) do
+      {:ok, snapshot(cfg, loaded)}
+    end
+  end
 
   @doc """
   Builds the validated snapshot a candidate metadata document `json` would
@@ -210,58 +217,6 @@ defmodule Authzura.Sources.Hasura do
   end
 
   # Loading.
-
-  defp attempt(%{max_retries: max} = cfg, retry) when retry <= max do
-    with {:ok, loaded} <- read(cfg),
-         :ok <- verify(cfg, loaded, retry) do
-      {:ok, snapshot(cfg, loaded)}
-    else
-      :changed -> attempt(cfg, retry + 1)
-      {:error, _reason} = error -> error
-    end
-  end
-
-  defp attempt(_cfg, _retry), do: {:error, :unstable_source}
-
-  defp read(%{repo: repo, data_repo: repo} = cfg) do
-    repo
-    |> read_only(fn ->
-      with {:ok, metadata} <- read_metadata(repo), do: read_data(cfg, metadata)
-    end)
-    |> with_metadata()
-  end
-
-  defp read(%{repo: repo, data_repo: data_repo} = cfg) do
-    with {:ok, metadata} <- read_only(repo, fn -> read_metadata(repo) end) do
-      data_repo
-      |> read_only(fn -> read_data(cfg, metadata) end)
-      |> with_metadata()
-    end
-  end
-
-  # Pairs what the data read returned with the metadata it was read for.
-  defp with_metadata({:ok, {metadata, data}}), do: {:ok, Map.put(data, :metadata, metadata)}
-  defp with_metadata({:error, _reason} = error), do: error
-
-  # A single transaction is coherent by itself; separate repos need a re-read.
-  defp verify(%{repo: repo, data_repo: repo}, _loaded, _retry), do: :ok
-
-  defp verify(
-         %{before_verify: hook} = cfg,
-         %{metadata: {_json, resource_version}, fingerprint: fingerprint},
-         retry
-       ) do
-    run_hook(hook, retry)
-
-    case current_version(cfg) do
-      {:ok, {^resource_version, ^fingerprint}} -> :ok
-      {:ok, _other} -> :changed
-      {:error, _reason} = error -> error
-    end
-  end
-
-  defp run_hook(nil, _retry), do: :ok
-  defp run_hook(hook, retry), do: hook.(retry)
 
   defp read_data(cfg, {json, version}) do
     with {:ok, data} <- introspect_document(cfg, json), do: {:ok, {{json, version}, data}}
@@ -386,7 +341,7 @@ defmodule Authzura.Sources.Hasura do
     end
   end
 
-  defp introspect_in(:own, repo, fun), do: read_only(repo, fun)
+  defp introspect_in(:own, repo, fun), do: Source.read_only(repo, fun)
 
   defp introspect_in(:current, repo, fun),
     do: current_transaction(repo, repo.in_transaction?(), fun)
@@ -401,15 +356,4 @@ defmodule Authzura.Sources.Hasura do
   defp current_transaction(repo, false, _fun),
     do:
       raise(ArgumentError, "transaction: :current needs #{inspect(repo)} to be in a transaction")
-
-  defp read_only(repo, fun) do
-    repo.transaction(fn ->
-      with {:ok, _result} <- repo.query(@isolation),
-           {:ok, value} <- fun.() do
-        value
-      else
-        {:error, reason} -> repo.rollback(reason)
-      end
-    end)
-  end
 end

@@ -3,7 +3,7 @@ defmodule Authzura.WriteScope do
 
   import Ecto.Query, only: [from: 2, where: 2]
 
-  alias Authzura.{Compiler, Scope, Session, Util}
+  alias Authzura.{Compiler, Predicate, Scope, Session, Util}
   alias Authzura.Model.{Permission, Snapshot, Table}
   alias Authzura.Store.Generation
   alias Ecto.{Query, Queryable}
@@ -17,19 +17,20 @@ defmodule Authzura.WriteScope do
         schema,
         %Session{role: role} = session,
         operation,
-        %Generation{snapshot: %Snapshot{tables: tables} = snapshot, config: %{adapter: adapter}} =
+        %Generation{snapshot: %Snapshot{tables: tables}, config: %{adapter: adapter}} =
           generation
       ) do
     query = Queryable.to_query(schema)
     {prefix, _name} = ref = Scope.root_ref(query, generation)
 
-    with {:ok, %Permission{} = permission} <- permission(snapshot, {role, ref, operation}),
+    with {:ok, %Permission{} = permission} <-
+           Generation.permission(generation, role, ref, operation),
          {:ok, target, check} <- predicates(permission),
          %Table{} = table <- Map.get(tables, ref),
          ctx = Compiler.root_ctx(table, tables, session, adapter, :permission),
          base = query |> Query.put_query_prefix(prefix) |> from(as: ^ctx.binding),
-         {:ok, target} <- scope(base, target, ctx),
-         {:ok, check} <- scope(base, check, ctx),
+         {:ok, target} <- scope(base, permission, :write_filter, target, ctx),
+         {:ok, check} <- scope(base, permission, :check, check, ctx),
          {:ok, presets} <- resolve_presets(permission.presets, table, ctx) do
       {:ok,
        %{
@@ -41,13 +42,6 @@ defmodule Authzura.WriteScope do
     else
       nil -> {:error, :forbidden}
       {:error, _reason} = error -> error
-    end
-  end
-
-  defp permission(%Snapshot{permissions: permissions}, key) do
-    case Map.get(permissions, key) do
-      %Permission{status: :ok, backend_only: false} = permission -> {:ok, permission}
-      _missing_or_denied -> {:error, :forbidden}
     end
   end
 
@@ -63,12 +57,17 @@ defmodule Authzura.WriteScope do
 
   defp predicates(%Permission{}), do: {:error, :forbidden}
 
-  defp scope(_query, nil, _ctx), do: {:ok, nil}
-
-  defp scope(query, ast, ctx) do
-    with {:ok, condition} <- Compiler.compile_public(ast, ctx),
-         do: {:ok, where(query, ^condition)}
+  defp scope(query, permission, kind, ast, ctx) do
+    with {:ok, base} <- compile_base(ast, ctx),
+         {:ok, condition} <- Predicate.compose(permission, kind, base, ctx),
+         do: {:ok, scoped_query(query, condition)}
   end
+
+  defp compile_base(nil, _ctx), do: {:ok, nil}
+  defp compile_base(ast, ctx), do: Compiler.compile_public(ast, ctx)
+
+  defp scoped_query(_query, nil), do: nil
+  defp scoped_query(query, condition), do: where(query, ^condition)
 
   defp resolve_presets(presets, %Table{columns: columns}, ctx) do
     with {:ok, values} <-

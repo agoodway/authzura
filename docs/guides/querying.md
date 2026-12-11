@@ -7,6 +7,11 @@ The examples use a `session` built as in [Sessions and JWT](#sessions-and-jwt).
 
 ## Sessions and JWT
 
+For the [native source](native.md#resolve-every-request), resolve each
+request with `Authzura.Assignments.session/2` in table mode. In claims mode,
+supply a system role name or a tenant role ID with its tenant. The following
+examples use the default Hasura source.
+
 An `Authzura.Session` is one resolved role plus its `x-hasura-*` variables.
 Build it from whatever your request pipeline already authenticated:
 
@@ -29,9 +34,8 @@ error. One role applies per request: roles are never merged.
 Authzura trusts the session it is handed. It does not authenticate anyone:
 build the session only from values your own code verified, such as a
 verified token or a trusted gateway header, never from raw client input.
-The one thing it does enforce is that the session's role is a role Hasura
-grants permissions to, and that session variables are cast to the column's
-type before any SQL runs (`{:invalid_session_value, name, reason}`).
+The role must have a grant. Authzura casts predicate variables to the
+column's type before issuing the data query (`{:invalid_session_value, name, reason}`).
 
 ### JWT
 
@@ -265,6 +269,11 @@ alias MyApp.Article
 certification of a whole query.
 
 ## Untrusted input
+
+Native requests put a bare expression in the `filter` field, as in
+`{"filter":{"title":{"eq":"Draft"}}}`. Stored native predicates carry a version
+envelope. Unknown and inaccessible columns produce the same error.
+The examples below use Hasura operator names.
 
 Requests built from user input (a JSON API's query parameters, say) go
 through the input functions, never through `where` or `order_by`.

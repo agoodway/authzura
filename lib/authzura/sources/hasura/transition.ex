@@ -27,6 +27,7 @@ defmodule Authzura.Sources.Hasura.Transition do
   address are returned exactly as stored.
   """
 
+  alias Authzura.Migration.Steps
   alias Authzura.Sources.Hasura.Metadata
   alias Authzura.Sources.Hasura.Normalize
   alias Authzura.Sources.Hasura.Normalize.Parse
@@ -144,7 +145,7 @@ defmodule Authzura.Sources.Hasura.Transition do
       when direction in [:up, :down] and is_list(steps) do
     with {:ok, parsed} <- Util.map_ok(steps, &parse_step/1) do
       parsed
-      |> orient(direction)
+      |> Steps.orient(direction)
       |> Util.reduce_ok(document, &run(&2, &1))
     end
   end
@@ -161,18 +162,11 @@ defmodule Authzura.Sources.Hasura.Transition do
   @spec table_dependents() :: [String.t()]
   def table_dependents, do: @table_dependents
 
-  defp orient(parsed, :up), do: parsed
-
-  defp orient(parsed, :down),
-    do: parsed |> Enum.reverse() |> Enum.map(&%{&1 | from: &1.to, to: &1.from})
-
   # Step parsing.
 
   defp parse_step({address, opts}) when is_list(opts) do
     with {:ok, ancestors, spec} <- locate_step(address),
-         {:ok, from} <- side(opts, :from, address),
-         {:ok, to} <- side(opts, :to, address),
-         :ok <- sides(spec, address, from, to),
+         {:ok, from, to} <- Steps.sides(address, opts, &error/3),
          :ok <- value(spec, address, from),
          :ok <- value(spec, address, to),
          {:ok, at} <- position(spec, address, opts) do
@@ -189,24 +183,6 @@ defmodule Authzura.Sources.Hasura.Transition do
       :error -> {:error, error(:invalid_step, address, "unknown address")}
     end
   end
-
-  defp side(opts, key, address) do
-    case Keyword.fetch(opts, key) do
-      {:ok, value} -> {:ok, value}
-      :error -> {:error, error(:invalid_step, address, "missing #{key}")}
-    end
-  end
-
-  defp sides(_spec, address, :absent, :absent),
-    do:
-      {:error,
-       error(
-         :invalid_step,
-         address,
-         "from and to are both absent; one of them must be a value (fill in to: with the value to create)"
-       )}
-
-  defp sides(_spec, _address, _from, _to), do: :ok
 
   defp value(_spec, _address, :absent), do: :ok
 
@@ -382,7 +358,7 @@ defmodule Authzura.Sources.Hasura.Transition do
         index -> {index, Enum.at(entries, index)}
       end
 
-    with :ok <- check_from(address, from, current(existing, spec)) do
+    with :ok <- Steps.check_from(address, from, current(existing, spec), &error/3) do
       write(container, {spec, address, entries, index, existing, at}, to)
     end
   end
@@ -401,19 +377,11 @@ defmodule Authzura.Sources.Hasura.Transition do
   defp write(container, {spec, _address, entries, index, entry, _at}, value),
     do: {:ok, replace(container, spec, entries, index, entry, value)}
 
-  # `==`, so numbers compare as JSON does (`1 == 1.0`).
-  defp check_from(_address, from, current) when from == current, do: :ok
-
-  defp check_from(address, from, current),
-    do:
-      {:error, error(:mismatch, address, "expected #{summary(from)}, stored #{summary(current)}")}
-
   defp drop(container, spec, address, entries, index, entry, at) do
-    with :ok <- check_position(spec, address, index, at) do
-      case Enum.filter(spec.dependents, &(Map.get(entry, &1) not in [nil, []])) do
-        [] -> {:ok, put_entries(container, spec, List.delete_at(entries, index))}
-        keys -> {:error, error(:has_dependents, address, "still holds #{Enum.join(keys, ", ")}")}
-      end
+    with :ok <- check_position(spec, address, index, at),
+         keys = Enum.filter(spec.dependents, &(Map.get(entry, &1) not in [nil, []])),
+         :ok <- Steps.dependents(address, keys, &error/3) do
+      {:ok, put_entries(container, spec, List.delete_at(entries, index))}
     end
   end
 
@@ -461,9 +429,4 @@ defmodule Authzura.Sources.Hasura.Transition do
 
   defp error(kind, address, detail),
     do: Error.exception(kind: kind, address: address, detail: detail)
-
-  defp summary(:absent), do: "absent"
-
-  defp summary(value) when is_map(value),
-    do: "a value with keys [#{value |> Map.keys() |> Enum.sort() |> Enum.join(", ")}]"
 end

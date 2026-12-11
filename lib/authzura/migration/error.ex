@@ -7,6 +7,7 @@ defmodule Authzura.Migration.Error do
 
     * `:no_transaction` - the migration runs outside a transaction
       (`@disable_ddl_transaction true`)
+    * `:would_drop_policy` - rollback would remove native policy or audit history
     * `:mismatch` - the stored value at an address is not the step's checked
       side (`from:` on up, `to:` on down)
     * `:has_dependents` - a drop would leave permissions, relationships,
@@ -28,6 +29,7 @@ defmodule Authzura.Migration.Error do
 
   @type kind ::
           :no_transaction
+          | :would_drop_policy
           | :mismatch
           | :has_dependents
           | :missing_parent

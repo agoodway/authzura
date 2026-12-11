@@ -97,6 +97,11 @@ defmodule Authzura.MixTask do
   if Code.ensure_loaded?(Igniter.Mix.Task) do
     alias Igniter.Mix.Task.{Args, Info}
 
+    @doc "Shared argument schema for migration generators."
+    @spec migration_info(keyword()) :: Info.t()
+    def migration_info(switches),
+      do: %Info{group: :authzura, schema: switches, positional: [:name], required: [:repo]}
+
     @doc """
     Parses an Igniter task's `argv` with `parse!/5`: the switches, positional
     arguments and required switches of the task's `info/2`, plus Igniter's

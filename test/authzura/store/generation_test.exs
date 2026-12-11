@@ -1,7 +1,8 @@
 defmodule Authzura.Store.GenerationTest do
   use ExUnit.Case, async: true
 
-  alias Authzura.Model.Snapshot
+  alias Authzura.Model.{Permission, Snapshot, Table}
+  alias Authzura.Sources.Native
   alias Authzura.Store.Generation
 
   @search {"public", "search"}
@@ -57,6 +58,64 @@ defmodule Authzura.Store.GenerationTest do
       assert Generation.admin_role?(%{admin_role: "root"}, "root")
       refute Generation.admin_role?(%{admin_role: "root"}, "user")
       refute Generation.admin_role?(%{admin_role: nil}, nil)
+    end
+  end
+
+  test "native admin requires a resolved system role id for both reads and functions" do
+    g = generation(%{admin_role: "root", source: {Native, []}})
+    refute Generation.admin_role?(g, "root")
+
+    roles = %{
+      "system-id" => %{name: "root", system?: true},
+      "tenant-id" => %{name: "root", system?: false}
+    }
+
+    g = %{g | snapshot: Map.put(g.snapshot, :roles, roles)}
+    assert Generation.admin_role?(g, "system-id")
+    assert Generation.function_allowed?(g, "system-id", @search)
+
+    for role <- [nil, "root", "tenant-id", "absent"] do
+      refute Generation.admin_role?(g, role)
+      refute Generation.function_allowed?(g, role, @search)
+    end
+  end
+
+  describe "permission/4" do
+    test "backend-only selects cannot reach root or preload access" do
+      ref = {"public", "articles"}
+      table = %Table{schema: "public", name: "articles", columns: %{}}
+      grant = %Permission{role: "reader", table: ref, operation: :select, backend_only: true}
+      generation = generation()
+
+      g = %{
+        generation
+        | snapshot: %{generation.snapshot | tables: %{ref => table}},
+          templates: %{{"reader", ref} => {grant, {:and, []}}}
+      }
+
+      assert {:error, :forbidden} = Generation.permission(g, "reader", ref, :select)
+      assert {:error, :forbidden} = Generation.access(g, "reader", ref)
+    end
+
+    test "selects and writes use separate indexes and refuse backend-only grants" do
+      table = {"public", "articles"}
+      select = %Permission{role: "user", table: table, operation: :select}
+      update = %{select | operation: :update}
+      private = %{update | operation: :delete, backend_only: true}
+
+      generation = %{
+        generation()
+        | templates: %{{"user", table} => {select, {:and, []}}},
+          write_permissions: %{
+            {"user", table, :update} => update,
+            {"user", table, :delete} => private
+          }
+      }
+
+      assert {:ok, ^select} = Generation.permission(generation, "user", table, :select)
+      assert {:ok, ^update} = Generation.permission(generation, "user", table, :update)
+      assert {:error, :forbidden} = Generation.permission(generation, "user", table, :delete)
+      assert {:error, :forbidden} = Generation.permission(generation, "user", table, :insert)
     end
   end
 end

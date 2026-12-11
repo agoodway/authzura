@@ -1,21 +1,63 @@
 # Security
 
-Authzura is deny by default: metadata that is unknown, untranslatable or
-uncompilable denies that role, table or operation and records a diagnostic.
-Nothing degrades into allowing access. It is also read-only: reads never
-write, and write operations are refused, not half-enforced. The one writer is
-the opt-in metadata apply (see [Writing metadata](#writing-metadata)).
+Authzura denies access by default. Unknown or unenforceable permissions
+produce diagnostics. Read executors use read-only transactions by default.
+`Authzura.write_scope/4` compiles explicit insert, update and delete grants.
+The host must apply the target, enforce writable columns and presets, check
+every affected identity and roll back on failure in one transaction. See
+[Compiling a write permission](querying.md#compiling-a-write-permission).
 
-Authzura trusts the session it is handed; see the trust model in
-[Sessions and JWT](querying.md#trust-model).
+Authenticate the subject and supply trusted session variables. In native
+table mode, resolve assignments again at every request. The session stamp
+prevents accidental bypass. A caller that constructs its own Elixir structs
+is trusted code. See [Sessions and JWT](querying.md#trust-model).
+
+## Native database privileges
+
+Use separate PostgreSQL logins for requests, tenant administration and
+deployment. The deploy role should own the schema and its objects for
+installation and upgrades. The following grants assume existing roles and
+the default schema. Grant access to application data separately.
+
+```sql
+GRANT USAGE ON SCHEMA authzura TO runtime, tenant_writer, deploy;
+GRANT SELECT ON authzura.roles, authzura.permissions, authzura.relationships,
+  authzura.tracked_tables, authzura.tracked_functions, authzura.function_permissions,
+  authzura.policy_versions, authzura.user_roles TO runtime, tenant_writer;
+GRANT INSERT, UPDATE, DELETE ON authzura.roles, authzura.permissions,
+  authzura.user_roles TO tenant_writer;
+GRANT INSERT ON authzura.audit_events TO tenant_writer;
+GRANT ALL ON ALL TABLES IN SCHEMA authzura TO deploy;
+```
+
+Keep runtime and writer logins separate from object owners. Neither should
+inherit privileges to change tracked objects, relationships or function
+grants, or update, delete or truncate audit events. Version triggers run
+with the owner's privileges. Only deployment credentials should prune audit
+history. Protect backups and results of administration calls as sensitive.
+
+The system-write trigger catches accidental edits to system roles and
+permissions, including attempts to truncate policy tables. Keep `TRUNCATE`
+privileges off both runtime and writer logins. Any connection can run `SET LOCAL authzura.system_write = 'on'`.
+A compromised writer with DML privileges on these shared tables could
+therefore change system policy. Direct writes to `user_roles` can also
+assign any system role, including a configured administrator role.
+
+For full isolation, keep direct writes to `roles`, `permissions` and
+`user_roles` out of the application connection. Route management calls
+through a separate trusted service with restricted write credentials.
+For each call, verify that the actor can manage the tenant and grant the
+specific role or derive from the requested base role. Only the deploy
+role should change system policy.
+
+Queries carrying policy, assignment and audit data disable Ecto query
+logging and query telemetry. Application data queries still need the
+[logging precautions](#query-logging) below.
 
 ## Unsupported features
 
-Stage one is select permissions on Postgres sources. These are not
-supported, and each is denied with a diagnostic rather than approximated:
+The following features are unsupported or restricted.
 
-- Writes: insert, update and delete permissions are parsed and kept, but
-  never enforced. The API only reads.
 - Aggregate queries (`group_by`, `having`, windows, aggregate selects).
 - Computed fields. A filter that references one is denied. A select
   permission's `computed_fields` grant is ignored with a `:warning`
@@ -298,7 +340,10 @@ When a reload fails, the active generation keeps serving reads until it has
 gone `max_staleness` (default 60 seconds) without being confirmed current,
 even after the poll has seen that the metadata changed. A revoked permission
 can therefore still be served for up to `max_staleness`, and indefinitely
-with `max_staleness: :infinity`. See
+with `max_staleness: :infinity` on Hasura. Native instances require a
+finite bound outside test builds. Assignment expiry and revocation are
+checked separately on the next session build, subject to the caller's
+[transaction snapshot](native.md#resolve-every-request). See
 [Configuration](configuration.md#caching-and-freshness).
 
 ## Hasura compatibility

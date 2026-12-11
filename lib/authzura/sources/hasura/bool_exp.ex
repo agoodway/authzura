@@ -58,9 +58,26 @@ defmodule Authzura.Sources.Hasura.BoolExp do
   syntactic or binding depth limit is `:too_deep` and is not descended into.
   """
 
+  import Authzura.FilterRules,
+    only: [
+      add_error: 3,
+      bind: 1,
+      cast: 5,
+      check_lhs: 4,
+      collect: 3,
+      fail: 3,
+      node: 3,
+      pattern: 3,
+      push: 2,
+      result: 1,
+      segment: 1,
+      supported: 2,
+      wrap: 2
+    ]
+
   import Authzura.Util, only: [is_plain_map: 1]
 
-  alias Authzura.{Adapter, AST}
+  alias Authzura.{Adapter, AST, FilterRules}
   alias Authzura.Model.{Column, Relationship, Table}
 
   @typedoc "Parse mode: metadata (`:permission`) or untrusted caller input (`:input`)."
@@ -128,14 +145,6 @@ defmodule Authzura.Sources.Hasura.BoolExp do
 
   @casts ["_cast", "$cast"]
 
-  @like_ops AST.like_ops()
-  @pattern_ops AST.pattern_ops()
-  # Every operator whose pattern becomes a Postgres regular expression:
-  # SIMILAR TO too, where `\"...\"` makes a capturing group.
-  @regex_ops [:regex, :iregex, :nregex, :niregex, :similar, :nsimilar]
-  # An unescaped backslash (after an even run of them) followed by 1-9.
-  @backreference ~r/(?<!\\)(?:\\\\)*\\[1-9]/
-  @max_pattern_bytes 1024
   @is_null_keys ["_is_null", "$is_null"]
 
   @doc """
@@ -229,9 +238,6 @@ defmodule Authzura.Sources.Hasura.BoolExp do
   defp session(@session_prefix <> _rest = name, _raw), do: {:session, name}
   defp session(@legacy_user_id, _raw), do: {:session, @user_id}
   defp session(_folded, raw), do: {:literal, raw}
-
-  defp result({ast, %{errors: []}}), do: {:ok, ast}
-  defp result({_ast, %{errors: errors}}), do: {:error, Enum.reverse(errors)}
 
   # Expressions (objects).
 
@@ -415,12 +421,7 @@ defmodule Authzura.Sources.Hasura.BoolExp do
   end
 
   defp comparison(key, value, column, at, state) do
-    node(at, state, fn _child, state ->
-      case compare(key, value, column, state) do
-        {:ok, ast} -> {ast, state}
-        {:error, reason} -> {nil, add_error(state, at, reason)}
-      end
-    end)
+    FilterRules.comparison(at, state, fn -> compare(key, value, column, state) end)
   end
 
   defp compare(key, value, %Column{name: name} = column, %{adapter: adapter, mode: mode}) do
@@ -434,28 +435,6 @@ defmodule Authzura.Sources.Hasura.BoolExp do
     end
   end
 
-  # Untrusted patterns are bounded, and a LIKE pattern Postgres would reject
-  # (a trailing escape) is refused before any SQL runs.
-  defp pattern(op, {:literal, value}, :input)
-       when op in @pattern_ops and is_binary(value) and byte_size(value) > @max_pattern_bytes,
-       do: {:error, {:invalid_literal, :pattern_too_long}}
-
-  defp pattern(op, {:literal, value}, :input) when op in @like_ops and is_binary(value) do
-    escapes = byte_size(value) - byte_size(String.trim_trailing(value, "\\"))
-    escaped_tail(rem(escapes, 2))
-  end
-
-  defp pattern(op, {:literal, value}, :input) when op in @regex_ops and is_binary(value),
-    do: @backreference |> Regex.match?(value) |> backreference()
-
-  defp pattern(_op, _operand, _mode), do: :ok
-
-  defp escaped_tail(1), do: {:error, {:invalid_literal, :trailing_escape}}
-  defp escaped_tail(0), do: :ok
-
-  defp backreference(true), do: {:error, {:invalid_literal, :backreference}}
-  defp backreference(false), do: :ok
-
   defp operator(key) when is_map_key(@operators, key), do: {:ok, Map.fetch!(@operators, key)}
 
   defp operator(key) when key in @column_comparisons,
@@ -464,85 +443,8 @@ defmodule Authzura.Sources.Hasura.BoolExp do
   defp operator(key) when key in @casts, do: {:error, {:unsupported, :cast}}
   defp operator(key), do: {:error, {:unknown_operator, key}}
 
-  defp supported({:ok, signature}, _key), do: {:ok, signature}
-  defp supported(:unsupported, key), do: {:error, {:unknown_operator, key}}
-
-  defp check_lhs(adapter, lhs, %Column{pg_type: pg_type} = column, key),
-    do: lhs |> adapter.lhs_compatible?(column) |> lhs_fits(key, pg_type)
-
-  defp lhs_fits(true, _key, _pg_type), do: :ok
-  defp lhs_fits(false, key, pg_type), do: {:error, {:operator_type_mismatch, key, pg_type}}
-
   defp tag(nil, _rhs, :input), do: {:error, :null_operand}
   # `_is_null` takes a JSON boolean; Hasura never reads a session variable there.
   defp tag(value, :boolean, _mode), do: {:ok, {:literal, value}}
   defp tag(value, _rhs, mode), do: {:ok, value(value, mode)}
-
-  defp cast({:session, _name} = operand, _rhs, _column, _adapter, _mode), do: {:ok, operand}
-
-  defp cast(operand, rhs, column, adapter, mode) do
-    case adapter.cast_value(operand, rhs, column, mode) do
-      {:ok, value} -> {:ok, {:literal, value}}
-      {:error, reason} -> {:error, {:invalid_literal, reason}}
-    end
-  end
-
-  # Node accounting. Every AST node (or node the input would produce) is
-  # counted and depth-checked before its children are read.
-
-  defp node(_at, %{halted?: true} = state, _build), do: {nil, state}
-
-  defp node(
-         %{depth: depth, binding: binding} = at,
-         %{
-           nodes: nodes,
-           limits: %{nodes: max_nodes, syntactic_depth: max_depth, binding_depth: max_binding}
-         } = state,
-         build
-       ) do
-    count = nodes + 1
-    state = %{state | nodes: count}
-
-    cond do
-      count > max_nodes ->
-        {nil, %{add_error(state, at, :too_large) | halted?: true}}
-
-      depth > max_depth or binding > max_binding ->
-        {nil, add_error(state, at, :too_deep)}
-
-      true ->
-        build.(%{at | depth: depth + 1}, state)
-    end
-  end
-
-  defp fail(at, state, reason),
-    do: node(at, state, fn _child, state -> {nil, add_error(state, at, reason)} end)
-
-  defp collect(entries, state, parse) do
-    {asts, state} =
-      Enum.reduce_while(entries, {[], state}, fn entry, {asts, state} ->
-        {ast, state} = parse.(entry, state)
-        {continue(state), {[ast | asts], state}}
-      end)
-
-    {Enum.reverse(asts), state}
-  end
-
-  defp continue(%{halted?: true}), do: :halt
-  defp continue(_state), do: :cont
-
-  defp wrap({child, state}, :not), do: {{:not, child}, state}
-  defp wrap({children, state}, op), do: {{op, children}, state}
-
-  # Paths are strings; a non-string key (possible only in Elixir-built
-  # input) is shown inspected.
-  defp segment(key) when is_binary(key), do: key
-  defp segment(key), do: inspect(key)
-
-  defp push(%{rpath: rpath} = at, segment), do: %{at | rpath: [segment | rpath]}
-
-  defp bind(%{binding: binding} = at), do: %{at | binding: binding + 1}
-
-  defp add_error(%{errors: errors} = state, %{rpath: rpath}, reason),
-    do: %{state | errors: [{Enum.reverse(rpath), reason} | errors]}
 end

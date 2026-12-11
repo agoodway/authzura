@@ -40,7 +40,38 @@ defmodule Authzura.Telemetry do
   `:throw` or `:exit`); the exception is re-raised unchanged.
   """
 
+  alias Authzura.Sources.Native
+  alias Authzura.Store
+  alias Authzura.Store.Generation
   alias Postgrex.Result
+
+  @doc "Bounds native telemetry to trusted system names and one tenant category."
+  @spec role(Generation.t(), String.t()) :: String.t() | :tenant_role
+  def role(%Generation{config: %{source: {Native, _}}, snapshot: snapshot}, id) do
+    case snapshot.roles[id] do
+      %{system?: true, name: name} -> name
+      _ -> :tenant_role
+    end
+  end
+
+  def role(%Generation{}, name), do: name
+
+  @doc false
+  def unresolved_role(instance, name) do
+    case Store.registered_source(instance) do
+      {:ok, source} when source != Native -> name
+      _ -> :tenant_role
+    end
+  end
+
+  @doc "Reports a cache load or eviction without identifying the role."
+  @spec role_cache(atom(), :load | :evict, atom()) :: :ok
+  def role_cache(instance, event, result),
+    do:
+      :telemetry.execute([:authzura, :role_cache, event], %{}, %{
+        instance: instance,
+        result: result
+      })
 
   @type classify(result) :: (result -> map())
 

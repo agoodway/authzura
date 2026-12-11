@@ -50,12 +50,13 @@ defmodule Authzura.Compiler do
 
   import Ecto.Query, only: [dynamic: 1, from: 2, join: 5, subquery: 1]
 
-  alias Authzura.{Adapter, AST, Session}
+  alias Authzura.{Adapter, AST, FilterRules, Session}
   alias Authzura.Compiler.Aliases
   alias Authzura.Model.{Column, Relationship, Table}
   alias Ecto.Query
 
   @type ctx :: %{
+          optional(:fenced?) => boolean(),
           table: Table.t(),
           tables: %{Table.table_ref() => Table.t()},
           session: Session.t() | :validate,
@@ -435,7 +436,8 @@ defmodule Authzura.Compiler do
       ) do
     with {:ok, column} <- fetch(columns, name, {:unknown_column, Table.ref(table), name}),
          {:ok, rhs} <- signature(adapter, op, column),
-         {:ok, bound} <- bind(value, rhs, column, ctx) do
+         {:ok, bound} <- bind(value, rhs, column, ctx),
+         :ok <- check_session_limits(bound, op, ctx) do
       {:ok, comparison(bound, op, column, ctx)}
     end
   end
@@ -509,6 +511,27 @@ defmodule Authzura.Compiler do
 
   defp bind(operand, rhs, column, %{adapter: adapter} = ctx) do
     with :ok <- adapter.bindable(rhs, column), do: bind_operand(operand, rhs, column, ctx)
+  end
+
+  # Only a tenant predicate can combine a session operand with input limits.
+  # Literal operands have already passed the same checks during parsing.
+  defp check_session_limits({:session_value, value}, op, %{fenced?: true}) do
+    operand = {:literal, value}
+
+    with :ok <- FilterRules.check_list(op, operand),
+         :ok <- FilterRules.pattern(op, operand, :input) do
+      :ok
+    else
+      {:error, _reason} -> {:error, :invalid_filter}
+    end
+  end
+
+  defp check_session_limits(_bound, _op, _ctx), do: :ok
+
+  @doc "Checks a preset's bindability without resolving session variables."
+  @spec validate_preset(AST.value(), Column.t(), ctx()) :: :ok | {:error, reason()}
+  def validate_preset(operand, %Column{} = column, %{session: :validate} = ctx) do
+    with {:ok, _bound} <- bind(operand, :column, column, ctx), do: :ok
   end
 
   @doc false

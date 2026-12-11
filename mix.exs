@@ -60,6 +60,7 @@ defmodule Authzura.MixProject do
     [
       # Core
       {:ecto, "~> 3.13"},
+      {:ecto_evolver, "~> 0.1.0"},
       {:ecto_sql, "~> 3.13"},
       {:postgrex, "~> 0.19 or ~> 1.0"},
       {:jason, "~> 1.4"},
@@ -115,7 +116,7 @@ defmodule Authzura.MixProject do
   end
 
   defp description do
-    "Enforces Hasura v2 select permissions on Ecto reads."
+    "Enforces Hasura v2 and native PostgreSQL permissions on Ecto queries."
   end
 
   defp package do
@@ -123,7 +124,8 @@ defmodule Authzura.MixProject do
       maintainers: ["Chase Pursley"],
       licenses: ["MIT"],
       links: %{"GitHub" => @source_url, "Changelog" => "#{@source_url}/blob/main/CHANGELOG.md"},
-      files: ~w(lib mix.exs README.md CHANGELOG.md usage-rules.md LICENSE .formatter.exs)
+      files:
+        ~w(lib priv/authzura mix.exs README.md CHANGELOG.md usage-rules.md LICENSE .formatter.exs)
     ]
   end
 
@@ -133,6 +135,7 @@ defmodule Authzura.MixProject do
       extras: [
         "README.md",
         "docs/guides/configuration.md",
+        "docs/guides/native.md",
         "docs/guides/querying.md",
         "docs/guides/security.md",
         "docs/guides/compatibility.md",

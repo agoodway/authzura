@@ -31,7 +31,7 @@ defmodule Authzura.Sources.Hasura.MigrationRunner do
   require Logger
 
   alias Authzura.DiagnosticFormat
-  alias Authzura.Migration.Error
+  alias Authzura.Migration.{Error, Steps}
   alias Authzura.Model.Snapshot
   alias Authzura.Sources.Hasura
   alias Authzura.Sources.Hasura.{Apply, Catalog, Normalize, Transition}
@@ -262,23 +262,17 @@ defmodule Authzura.Sources.Hasura.MigrationRunner do
   # the document the earlier steps left.
   defp transition(stored, steps, direction) do
     Util.reduce_ok(
-      ordered(steps, direction),
+      Steps.ordered(steps, direction),
       stored || Transition.empty(),
       &apply_step(&2, &1, direction, stored)
     )
   end
 
-  defp ordered(steps, :up), do: steps
-  defp ordered(steps, :down), do: Enum.reverse(steps)
-
   defp apply_step(document, step, direction, stored) do
-    with {:ok, step} <- matched(document, step, checked(direction), stored) do
+    with {:ok, step} <- matched(document, step, Steps.checked(direction), stored) do
       document |> Transition.apply_steps([step], direction) |> transitioned()
     end
   end
-
-  defp checked(:up), do: :from
-  defp checked(:down), do: :to
 
   # A checked side that normalizes to the stored value at its address takes
   # the stored value, so `Transition`'s exact check passes. A step with no
@@ -314,7 +308,7 @@ defmodule Authzura.Sources.Hasura.MigrationRunner do
       {:ok, edited} ->
         with {:ok, left} <- normalized_at(document, address, stored),
              {:ok, right} <- normalized_at(edited, address, stored),
-             do: {:ok, left == right}
+             do: {:ok, Steps.same?(left, right)}
 
       {:error, %Transition.Error{}} ->
         {:ok, false}

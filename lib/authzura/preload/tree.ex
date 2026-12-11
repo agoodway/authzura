@@ -93,7 +93,7 @@ defmodule Authzura.Preload.Tree do
 
   import Authzura.Util, only: [is_plain_map: 1]
 
-  alias Authzura.{AST, Compiler, SchemaFields, Scope, Session, Util}
+  alias Authzura.{AST, Compiler, Predicate, SchemaFields, Scope, Session, Util}
   alias Authzura.Model.{Column, Permission, Relationship, Snapshot, Table}
   alias Authzura.Store.Generation
   alias Ecto.Association.{BelongsTo, Has}
@@ -567,15 +567,15 @@ defmodule Authzura.Preload.Tree do
   defp key_column(_columns, _pair), do: {:error, :forbidden}
 
   # The target's row filter, compiled once for the whole call.
-  defp condition({_permission, filter}, table, %{
+  defp condition({%Permission{} = permission, filter}, table, %{
          tables: tables,
          session: session,
          adapter: adapter
        }) do
-    Compiler.compile_public(
-      filter,
-      Compiler.root_ctx(table, tables, session, adapter, :permission)
-    )
+    ctx = Compiler.root_ctx(table, tables, session, adapter, :permission)
+
+    with {:ok, condition} <- Compiler.compile_public(filter, ctx),
+         do: Predicate.compose(permission, :filter, condition, ctx)
   end
 
   # Columns outside `selectable` and sorted columns outside `allowed`,
