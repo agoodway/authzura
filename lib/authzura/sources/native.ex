@@ -7,11 +7,10 @@ defmodule Authzura.Sources.Native do
 
   alias Authzura.Adapters.Postgres
   alias Authzura.Model.Snapshot
-  alias Authzura.Native.Schema
+  alias Authzura.Native.{Policy, Schema}
   alias Authzura.Source
-  alias Authzura.Sources.Native.{Derive, Filter, Loader, Version}
+  alias Authzura.Sources.Native.{Derive, Filter, Loader}
   alias Authzura.Store
-  alias Ecto.UUID
   alias EctoEvolver.Adapters.Postgres, as: Identifier
 
   @impl true
@@ -67,7 +66,7 @@ defmodule Authzura.Sources.Native do
   defp read_role(cfg, id), do: Source.read_only(cfg.repo, fn -> role(cfg, id) end)
 
   defp role(cfg, role_id) do
-    case role_rows(cfg, [role_id]) do
+    case Policy.tenant_role_rows(cfg, [role_id]) do
       [[id, tenant, base, counter, digest]] ->
         {:ok,
          %{
@@ -88,25 +87,9 @@ defmodule Authzura.Sources.Native do
     before_query(opts, :before_role_versions)
 
     safe(fn ->
-      rows = role_rows(config(opts), role_ids)
+      rows = Policy.tenant_role_rows(config(opts), role_ids)
       {:ok, Map.new(rows, fn [id, _, _, counter, digest] -> {id, {counter, digest}} end)}
     end)
-  end
-
-  # Loading and polling must hash exactly the same rows in the same order.
-  defp role_rows(%{prefix: prefix} = cfg, ids) do
-    sql = """
-    SELECT r.id::text, r.tenant_id, r.base_role_id::text, coalesce(v.version, 0),
-           md5(jsonb_build_array(
-             r.id, r.tenant_id, r.base_role_id, r.name, r.description, r.lock_version,
-             (SELECT jsonb_agg(p ORDER BY p.id) FROM #{prefix}.permissions p WHERE p.role_id = r.id)
-           )::text)
-    FROM #{prefix}.roles r
-    LEFT JOIN #{prefix}.policy_versions v ON v.partition = 'role:' || r.id
-    WHERE NOT r.is_system AND r.id = ANY($1::text[]::uuid[])
-    """
-
-    query!(cfg, sql, [Enum.filter(ids, &role_id?/1)]).rows
   end
 
   if Application.compile_env(:authzura, :test_hooks, false) do
@@ -119,11 +102,6 @@ defmodule Authzura.Sources.Native do
     defp before_verify(_opts), do: nil
     defp before_query(_opts, _key), do: :ok
   end
-
-  @doc false
-  @spec role_id?(term()) :: boolean()
-  def role_id?(id) when is_binary(id) and byte_size(id) == 36, do: UUID.cast(id) == {:ok, id}
-  def role_id?(_), do: false
 
   @doc false
   @spec instance(atom()) :: {:ok, map()} | {:error, :not_native | :not_ready}
@@ -163,47 +141,6 @@ defmodule Authzura.Sources.Native do
   end
 
   @doc false
-  def query!(%{repo: repo}, sql, params \\ []),
-    do: repo.query!(sql, params, Source.quiet([]))
-
-  @doc false
-  @spec insert_permission!(map(), String.t(), map()) :: :ok
-  def insert_permission!(
-        %{prefix: prefix} = cfg,
-        id,
-        %{table: {schema, table}, operation: operation} = permission
-      ) do
-    params = [
-      id,
-      schema,
-      table,
-      to_string(operation),
-      Map.get(permission, :columns, []),
-      permission[:filter],
-      permission[:check],
-      permission[:presets],
-      permission[:row_limit],
-      Map.get(permission, :allow_aggregations, false),
-      permission[:root_fields],
-      Map.get(permission, :backend_only, false),
-      permission[:id]
-    ]
-
-    query!(
-      cfg,
-      """
-      INSERT INTO #{prefix}.permissions
-        (role_id, table_schema, table_name, operation, columns, filter, "check",
-         presets, row_limit, allow_aggregations, root_fields, backend_only, id)
-      VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, coalesce($13::text::uuid, gen_random_uuid()))
-      """,
-      params
-    )
-
-    :ok
-  end
-
-  @doc false
   @spec safe((-> result)) :: result | {:error, module()} when result: term()
   def safe(fun) do
     fun.()
@@ -212,7 +149,7 @@ defmodule Authzura.Sources.Native do
   end
 
   defp policy(cfg) do
-    with {:ok, raw} <- Loader.read(cfg), do: {:ok, {raw, Version.system(cfg)}}
+    with {:ok, raw} <- Loader.read(cfg), do: {:ok, {raw, Policy.system_version(cfg)}}
   end
 
   defp data(%{adapter: adapter, data_repo: repo}, {%{refs: refs}, _} = metadata) do
@@ -227,7 +164,7 @@ defmodule Authzura.Sources.Native do
 
   defp current(%{repo: repo, data_repo: data_repo, adapter: adapter} = cfg) do
     with {:ok, {version, refs}} <-
-           Source.read_only(repo, fn -> {:ok, {Version.system(cfg), Loader.refs(cfg)}} end),
+           Source.read_only(repo, fn -> {:ok, {Policy.system_version(cfg), Loader.refs(cfg)}} end),
          {:ok, fingerprint} <- adapter.fingerprint(data_repo, refs),
          do: {:ok, {version, fingerprint}}
   end

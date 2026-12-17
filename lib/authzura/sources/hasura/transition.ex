@@ -113,17 +113,17 @@ defmodule Authzura.Sources.Hasura.Transition do
 
   @doc """
   The value stored at `address`, or `:error` when there is none (also when a
-  parent is missing or the address is unknown).
+  parent is missing or stored more than once, or the address is unknown).
   """
   @spec fetch(map(), address()) :: {:ok, value()} | :error
   def fetch(document, address) do
     with {:ok, ancestors, spec} <- locate(address),
-         {:ok, container, _trail} <- descend(document, ancestors, []),
+         {:ok, container, _trail} <- descend(document, ancestors, address),
          %{} = entry <- find(container, spec) do
       {:ok, strip(entry, spec)}
     else
       :error -> :error
-      {:error, _missing_parent} -> :error
+      {:error, %Error{}} -> :error
       nil -> :error
     end
   end
@@ -152,6 +152,68 @@ defmodule Authzura.Sources.Hasura.Transition do
 
   def apply_steps(_document, _steps, _direction),
     do: {:error, error(:invalid_step, nil, "steps are not a list")}
+
+  @doc """
+  Refuses a key that no parser of the stored form reads, or that is not a
+  string, in either value of any step; the error names the step's address
+  and the place in its value, never a key. `Normalize` drops such a key
+  without a word, so a rule that holds one can read tighter than it is.
+  """
+  @spec known_keys([step()]) :: :ok | {:error, Normalize.Error.t()}
+  def known_keys(steps) when is_list(steps) do
+    case Parse.run(fn -> each_value!(steps, &value_keys!/3) end) do
+      {:ok, :ok} -> :ok
+      {:error, %Normalize.Error{} = error} -> {:error, error}
+    end
+  end
+
+  def known_keys(_steps), do: :ok
+
+  @doc false
+  # Calls `check.(address, value, path)` for each map `from` and `to` value of
+  # `steps`, `path` naming the step. A step of another shape holds none.
+  @spec each_value!([step()], (term(), map(), Parse.path() -> term())) :: :ok
+  def each_value!(steps, check) when is_function(check, 3) do
+    for {address, opts} <- steps,
+        is_list(opts),
+        path = ["steps", label(address)],
+        key <- [:from, :to],
+        is_map(value = Keyword.get(opts, key)) do
+      check.(address, value, path)
+    end
+
+    :ok
+  end
+
+  defp value_keys!({:source, name}, value, path),
+    do: Normalize.Source.known_keys!(Map.put(value, "name", name), path)
+
+  defp value_keys!({:table, _source, _table}, value, path),
+    do: Normalize.Table.known_keys!(value, path)
+
+  defp value_keys!({:permission, _source, _table, op, role}, value, path)
+       when is_map_key(@permission_sections, op),
+       do:
+         Normalize.Permission.known_keys!(
+           %{Map.fetch!(@permission_sections, op) => [Map.put(value, "role", role)]},
+           path
+         )
+
+  defp value_keys!({:relationship, _source, _table, kind, name}, value, path)
+       when is_map_key(@relationship_sections, kind),
+       do:
+         Normalize.Relationship.known_keys!(
+           %{Map.fetch!(@relationship_sections, kind) => [Map.put(value, "name", name)]},
+           path
+         )
+
+  defp value_keys!({:function, _source, _function}, value, path),
+    do: Normalize.Source.known_function!(value, path)
+
+  defp value_keys!({:function_permission, _source, _function, _role}, value, path),
+    do: Parse.known_keys!(value, [], path, "a function permission")
+
+  defp value_keys!(_address, _value, _path), do: :ok
 
   @doc "Replays `steps` up from `empty/0`, as the baseline does."
   @spec replay([step()]) :: {:ok, map()} | {:error, Error.t()}
@@ -301,24 +363,46 @@ defmodule Authzura.Sources.Hasura.Transition do
     }
   end
 
-  defp qualified_key(%{"schema" => _, "name" => _} = entry), do: Parse.identity_key(entry)
-  defp qualified_key(_entry), do: nil
+  defp qualified_key(stored) do
+    case Parse.identity(stored) do
+      {:ok, qualified} -> qualified
+      :error -> nil
+    end
+  end
 
   # Walking and rebuilding.
 
-  defp descend(container, [], trail), do: {:ok, container, trail}
+  # The entry that holds `address`'s own, reached through `ancestors`, and the
+  # trail that rebuilds the document around it.
+  defp descend(container, ancestors, address, trail \\ [])
 
-  defp descend(container, [{address, spec} | rest], trail) do
-    entries = Map.get(container, spec.list_key, [])
+  defp descend(container, [], _address, trail), do: {:ok, container, trail}
 
-    case Enum.find_index(entries, &matches?(&1, spec)) do
-      nil ->
-        {:error, address}
+  defp descend(container, [{parent, spec} | rest], address, trail) do
+    entries = entries(container, spec)
 
-      index ->
-        descend(Enum.at(entries, index), rest, [
-          {container, spec.list_key, entries, index} | trail
-        ])
+    case sole_index(entries, spec, address, parent) do
+      {:ok, nil} ->
+        {:error, error(:missing_parent, address, "#{label(parent)} is not in the document")}
+
+      {:ok, index} ->
+        trail = [{container, spec.list_key, entries, index} | trail]
+        descend(Enum.at(entries, index), rest, address, trail)
+
+      {:error, %Error{}} = error ->
+        error
+    end
+  end
+
+  # The index of the entry stored at `stored`, the step's address or one of
+  # its parents, or nil for none. The engine applies the last of several
+  # entries for one object, so editing any of them could leave another in
+  # force: more than one is refused.
+  defp sole_index(entries, spec, address, stored) do
+    case for({entry, index} <- Enum.with_index(entries), matches?(entry, spec), do: index) do
+      [] -> {:ok, nil}
+      [index] -> {:ok, index}
+      _several -> {:error, error(:mismatch, address, "#{label(stored)} is stored more than once")}
     end
   end
 
@@ -328,37 +412,36 @@ defmodule Authzura.Sources.Hasura.Transition do
     end)
   end
 
-  defp matches?(entry, spec), do: spec.sort_key.(entry) == spec.id
+  defp matches?(entry, spec), do: sort_key(entry, spec) == spec.id
+
+  # An entry that is not an object has no key, so no address matches it and it
+  # stays in place for normalizing to refuse.
+  defp sort_key(entry, spec) when is_map(entry), do: spec.sort_key.(entry)
+  defp sort_key(_entry, _spec), do: nil
 
   defp find(container, spec),
-    do: container |> Map.get(spec.list_key, []) |> Enum.find(&matches?(&1, spec))
+    do: container |> entries(spec) |> Enum.find(&matches?(&1, spec))
+
+  # An absent or null list holds no entries.
+  defp entries(container, spec), do: Map.get(container, spec.list_key) || []
 
   defp strip(entry, spec), do: Map.drop(entry, [spec.id_key | spec.dependents])
 
   # Running one step.
 
   defp run(document, %{address: address, ancestors: ancestors} = step) do
-    case descend(document, ancestors, []) do
-      {:ok, container, trail} ->
-        with {:ok, container} <- change(container, step) do
-          {:ok, rebuild(container, trail)}
-        end
-
-      {:error, parent} ->
-        {:error, error(:missing_parent, address, "#{label(parent)} is not in the document")}
+    with {:ok, container, trail} <- descend(document, ancestors, address),
+         {:ok, container} <- change(container, step) do
+      {:ok, rebuild(container, trail)}
     end
   end
 
   defp change(container, %{spec: spec, address: address, from: from, to: to, at: at}) do
-    entries = Map.get(container, spec.list_key, [])
+    entries = entries(container, spec)
 
-    {index, existing} =
-      case Enum.find_index(entries, &matches?(&1, spec)) do
-        nil -> {nil, nil}
-        index -> {index, Enum.at(entries, index)}
-      end
-
-    with :ok <- Steps.check_from(address, from, current(existing, spec), &error/3) do
+    with {:ok, index} <- sole_index(entries, spec, address, address),
+         existing = index && Enum.at(entries, index),
+         :ok <- Steps.check_from(address, from, current(existing, spec), &error/3) do
       write(container, {spec, address, entries, index, existing, at}, to)
     end
   end
@@ -410,8 +493,8 @@ defmodule Authzura.Sources.Hasura.Transition do
   defp split(%{positional: true}, entries, _entry, nil), do: {entries, []}
 
   defp split(spec, entries, entry, _at) do
-    key = spec.sort_key.(entry)
-    Enum.split_while(entries, &(spec.sort_key.(&1) < key))
+    key = sort_key(entry, spec)
+    Enum.split_while(entries, &(sort_key(&1, spec) < key))
   end
 
   defp replace(container, spec, entries, index, entry, value) do

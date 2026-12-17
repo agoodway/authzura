@@ -7,7 +7,7 @@ defmodule Authzura.Assignments do
   Writes accept a role UUID, an actor and an optional reason. Pass a host
   `:multi` to compose changes with other writes on the policy repo.
   """
-  alias Authzura.Native.Audit
+  alias Authzura.Native.{Audit, Policy, UserRoles}
   alias Authzura.Session
   alias Authzura.Sources.Native
   alias Ecto.Multi
@@ -25,23 +25,11 @@ defmodule Authzura.Assignments do
 
   defp resolve(%{assignments: :claims}, _, _), do: {:error, :assignments_disabled}
 
-  defp resolve(%{prefix: prefix} = cfg, instance, opts) do
+  defp resolve(cfg, instance, opts) do
     tenant = Keyword.fetch!(opts, :tenant)
     {type, subject} = Keyword.fetch!(opts, :subject)
 
-    sql = """
-    SELECT r.id::text, coalesce(b.name,r.name)
-    FROM #{prefix}.user_roles u
-    JOIN #{prefix}.roles r ON r.id = u.role_id
-    LEFT JOIN #{prefix}.roles b ON b.id = r.base_role_id AND b.is_system
-    WHERE u.tenant_id=$1 AND u.subject_type=$2 AND u.subject_id=$3
-      AND (r.is_system OR r.tenant_id=$1)
-      AND (u.expires_at IS NULL OR u.expires_at > statement_timestamp())
-      AND ($4::text IS NULL OR r.name=$4 OR r.id::text=$4)
-    LIMIT 2
-    """
-
-    rows = Native.query!(cfg, sql, [tenant, type, subject, opts[:requested_role]]).rows
+    rows = UserRoles.live_roles(cfg, tenant, type, subject, opts[:requested_role])
     result = choose(rows, instance, tenant, opts)
 
     :telemetry.execute([:authzura, :assignments, :resolve], %{}, %{
@@ -65,9 +53,8 @@ defmodule Authzura.Assignments do
   def system_session(instance, opts) do
     with {:ok, cfg} <- Native.instance(instance) do
       name = Keyword.fetch!(opts, :role)
-      sql = "SELECT id::text FROM #{cfg.prefix}.roles WHERE is_system AND name=$1"
 
-      case Native.query!(cfg, sql, [name]).rows do
+      case Policy.system_role_rows(cfg, name) do
         [[id]] -> stamp(instance, :system, id, name, opts)
         [] -> @forbidden
       end
@@ -113,26 +100,14 @@ defmodule Authzura.Assignments do
   end
 
   defp validate_role(:subject, _), do: :ok
-  defp validate_role(:role, opts), do: if(Native.role_id?(opts[:role]), do: :ok, else: @forbidden)
+  defp validate_role(:role, opts), do: if(Policy.role_id?(opts[:role]), do: :ok, else: @forbidden)
 
-  defp insert(%{prefix: prefix} = cfg, opts) do
+  defp insert(cfg, opts) do
     {type, subject} = Keyword.fetch!(opts, :subject)
     tenant = Keyword.fetch!(opts, :tenant)
     role = Keyword.fetch!(opts, :role)
 
-    sql = """
-    WITH target AS (
-      SELECT id, name FROM #{prefix}.roles
-      WHERE id=$4::text::uuid AND (is_system OR tenant_id=$1) FOR KEY SHARE
-    )
-    INSERT INTO #{prefix}.user_roles (tenant_id,subject_type,subject_id,role_id,expires_at,granted_by)
-    SELECT $1,$2,$3,id,$5,$6 FROM target
-    ON CONFLICT (tenant_id, subject_type, subject_id, role_id)
-    DO UPDATE SET expires_at=EXCLUDED.expires_at, granted_by=EXCLUDED.granted_by, granted_at=statement_timestamp()
-    RETURNING id::text, (SELECT name FROM target), to_jsonb(old), to_jsonb(new)
-    """
-
-    case Native.query!(cfg, sql, [tenant, type, subject, role, opts[:expires_at], opts[:actor]]).rows do
+    case UserRoles.grant(cfg, tenant, type, subject, role, opts[:expires_at], opts[:actor]) do
       [] ->
         @forbidden
 
@@ -152,17 +127,9 @@ defmodule Authzura.Assignments do
     end
   end
 
-  defp remove(%{prefix: prefix} = cfg, opts, scope) do
+  defp remove(cfg, opts, scope) do
     {type, subject} = Keyword.fetch!(opts, :subject)
-    {where, args} = removal(scope, opts)
-
-    sql = """
-    DELETE FROM #{prefix}.user_roles u USING #{prefix}.roles r
-    WHERE u.role_id=r.id AND u.subject_type=$1 AND u.subject_id=$2 #{where}
-    RETURNING u.tenant_id, u.role_id::text, r.name, to_jsonb(u)
-    """
-
-    rows = Native.query!(cfg, sql, [type, subject | args]).rows
+    rows = revoke_rows(scope, cfg, type, subject, opts)
 
     events =
       for [tenant, role, name, record] <- rows do
@@ -180,15 +147,21 @@ defmodule Authzura.Assignments do
     {:ok, %{count: length(rows)}, events}
   end
 
-  defp removal(:role, opts),
+  defp revoke_rows(:role, cfg, type, subject, opts),
     do:
-      {"AND u.tenant_id=$3 AND u.role_id=$4::text::uuid",
-       [Keyword.fetch!(opts, :tenant), Keyword.fetch!(opts, :role)]}
+      UserRoles.revoke_role(
+        cfg,
+        type,
+        subject,
+        Keyword.fetch!(opts, :tenant),
+        Keyword.fetch!(opts, :role)
+      )
 
-  defp removal(:subject, opts) do
+  # Without `:tenant`, the subject is revoked in every tenant.
+  defp revoke_rows(:subject, cfg, type, subject, opts) do
     case Keyword.fetch(opts, :tenant) do
-      :error -> {"", []}
-      {:ok, tenant} -> {"AND u.tenant_id=$3", [tenant]}
+      {:ok, tenant} -> UserRoles.revoke_subject_in(cfg, type, subject, tenant)
+      :error -> UserRoles.revoke_subject_everywhere(cfg, type, subject)
     end
   end
 
@@ -198,11 +171,7 @@ defmodule Authzura.Assignments do
     with {:ok, cfg} <- Native.instance(instance) do
       {type, id} = Keyword.fetch!(opts, :subject)
 
-      list(cfg, "u.tenant_id=$1 AND u.subject_type=$2 AND u.subject_id=$3", [
-        Keyword.fetch!(opts, :tenant),
-        type,
-        id
-      ])
+      {:ok, UserRoles.for_subject(cfg, Keyword.fetch!(opts, :tenant), type, id)}
     end
   end
 
@@ -210,22 +179,7 @@ defmodule Authzura.Assignments do
   @spec list_for_role(atom(), keyword()) :: {:ok, [map()]} | {:error, term()}
   def list_for_role(instance, opts) do
     with {:ok, cfg} <- Native.instance(instance), :ok <- validate_role(:role, opts) do
-      list(cfg, "u.tenant_id=$1 AND u.role_id=$2::text::uuid", [
-        Keyword.fetch!(opts, :tenant),
-        Keyword.fetch!(opts, :role)
-      ])
+      {:ok, UserRoles.for_role(cfg, Keyword.fetch!(opts, :tenant), Keyword.fetch!(opts, :role))}
     end
-  end
-
-  @fields ~w(id tenant_id subject_type subject_id role_id role_name expires_at granted_by granted_at)a
-  defp list(%{prefix: prefix} = cfg, where, args) do
-    sql = """
-    SELECT u.id::text,u.tenant_id,u.subject_type,u.subject_id,u.role_id::text,r.name,u.expires_at,u.granted_by,u.granted_at
-    FROM #{prefix}.user_roles u JOIN #{prefix}.roles r ON r.id=u.role_id
-    WHERE #{where} ORDER BY u.id
-    """
-
-    rows = Native.query!(cfg, sql, args).rows
-    {:ok, Enum.map(rows, &Map.new(Enum.zip(@fields, &1)))}
   end
 end

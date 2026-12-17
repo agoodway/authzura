@@ -95,6 +95,6 @@ Details: [benchmark triage](https://github.com/agoodway/authzura/blob/main/bench
 
 ## Real-world check
 
-Pending: before each release, `mix authzura.check` runs against a large
-real-world Hasura v2 metadata set; only counts go in the CHANGELOG.
+Before each release, `mix authzura.check` runs against a large real-world
+Hasura v2 metadata set; only its counts go in the CHANGELOG.
 Later work: single-statement preloads.

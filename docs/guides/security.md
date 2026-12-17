@@ -291,25 +291,56 @@ preloads with a warning, so a read is refused before it reaches SQL.
 
 ## Writing metadata
 
-At runtime Authzura only reads `hdb_catalog`. `mix authzura.metadata.apply`
-and `Authzura.Sources.Hasura.Apply.run/2` write it, so run them through a
-dedicated deploy role, never the role your application serves requests
-with:
+At runtime Authzura only reads `hdb_catalog`. `mix authzura.metadata.apply`,
+`Authzura.Sources.Hasura.Apply.run/2` and a metadata migration (a baseline
+that creates, and every later step) write it, so run them through a dedicated
+deploy role, never the role your application serves requests with:
 
-- the deploy role (the metadata repo's) needs `SELECT`, `INSERT` and
-  `UPDATE` on `hdb_catalog.hdb_metadata` and
+- the deploy role (the metadata repo's) needs `USAGE` on the `hdb_catalog`
+  schema, `SELECT`, `INSERT` and `UPDATE` on `hdb_catalog.hdb_metadata` and
   `hdb_catalog.hdb_schema_notifications`, `SELECT` and `UPDATE` on
   `hdb_catalog.hdb_version` (for the share lock the write takes), and
-  `CREATE` on the database only for the first run on a database without
-  `hdb_catalog`
-- the runtime role Authzura reads with needs `SELECT` on
-  `hdb_catalog.hdb_metadata` only
+  `CREATE` only for the first run: on the database when it has no
+  `hdb_catalog`, or on the `hdb_catalog` schema when it exists without the
+  catalog
+- the runtime role Authzura reads with needs only `USAGE` on the schema and
+  `SELECT` on `hdb_catalog.hdb_metadata`
+- a role that only reads for `mix authzura.metadata.apply --dry-run` or
+  `mix authzura.metadata.dump` needs `USAGE` and `SELECT` on `hdb_metadata` and
+  on `hdb_catalog.hdb_version`, which they read to check the catalog version
+- a baseline, with or without `create: false`, takes `FOR SHARE` locks on
+  `hdb_version` and an `EXCLUSIVE` lock on `hdb_metadata` before it reads.
+  PostgreSQL grants the row locks only with `UPDATE` on `hdb_version`, and the
+  table lock with `UPDATE`, `DELETE` or `TRUNCATE` on `hdb_metadata`
+
+When the `hdb_catalog` schema exists before the first run, the catalog is
+created in it under the schema's owner and grants. Whoever can write
+`hdb_metadata` sets every permission Authzura enforces, so check first that:
+
+- the schema's owner is the deploy role or a role you trust as much: an owner
+  can drop any table in the schema and put its own in its place
+- no other role, `PUBLIC` included, holds `CREATE` on the schema: it could add
+  objects there, such as a table under a catalog name
+- default privileges give no other role access to the tables the deploy role
+  creates. `INSERT`, `UPDATE` or `DELETE` lets that role change the
+  permissions, and `SELECT` lets it read the metadata with its connection
+  settings
+
+In `psql`, `\dn+ hdb_catalog` shows the owner and the grants on the schema,
+and `\ddp` the default privileges, both those set for `hdb_catalog` and those
+set for every schema.
 
 The stored metadata holds each source's connection settings. Give
 `database_url` as `from_env` rather than a literal URL, so the row carries
 no password. The writer keeps the document out of the repo's query log and
 its query telemetry, and its output names roles, tables and operations but
-never metadata values. The reader does the same for the query that returns
+never metadata values. `mix authzura.metadata.dump`, which writes the stored
+metadata to files, refuses a source that may hold a credential inline and a
+`validate_input` header with a literal value. It does not recognise a literal
+in a filter, a token in a URL path or the free text of a `comment`, so read the
+first dump before you commit it (see
+[What it refuses to dump](metadata-migrations.md#what-it-refuses-to-dump)).
+The reader does the same for the query that returns
 the document; the version polls return only the resource version, the
 `md5` digest, the source kind and table names.
 
@@ -361,6 +392,11 @@ What is not supported is denied with a diagnostic, as listed under
 [Unsupported features](#unsupported-features). To check your own metadata
 against it, run
 [`mix authzura.check`](https://hexdocs.pm/authzura/Mix.Tasks.Authzura.Check.html).
+A problem in an insert, update or delete permission (`validate_input`, an
+operator Authzura does not read) denies only that write and is a warning, so the
+task exits 0 for it and Hasura still honours the rule. Run it with `--strict`
+and read every line (see
+[Moving from a metadata directory](metadata-migrations.md#moving-from-a-metadata-directory)).
 
 How agreement with Hasura and cost against it are measured, with the known
 gaps: [Compatibility](compatibility.md).

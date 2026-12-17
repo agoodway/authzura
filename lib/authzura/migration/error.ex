@@ -9,7 +9,8 @@ defmodule Authzura.Migration.Error do
       (`@disable_ddl_transaction true`)
     * `:would_drop_policy` - rollback would remove native policy or audit history
     * `:mismatch` - the stored value at an address is not the step's checked
-      side (`from:` on up, `to:` on down)
+      side (`from:` on up, `to:` on down), or an object the address names is
+      stored more than once
     * `:has_dependents` - a drop would leave permissions, relationships,
       tables or functions behind
     * `:missing_parent` - the table, function or source an address sits under

@@ -8,7 +8,110 @@ defmodule Authzura.Sources.Hasura.Normalize.Source do
   import Authzura.Sources.Hasura.Normalize.Parse
 
   alias Authzura.Sources.Hasura.Metadata
-  alias Authzura.Sources.Hasura.Normalize.{Connection, Sections, Table}
+  alias Authzura.Sources.Hasura.Normalize.{Connection, Parse, Sections, Table}
+
+  # The keys the parsers below read, and those of the sections `Sections`
+  # refuses unless empty (`Metadata.hs`, `Hasura/RQL/Types/Metadata/Common.hs`).
+  @section_keys ~w(native_queries stored_procedures logical_models query_tags health_check)
+  @keys ~w(name kind tables functions configuration customization) ++ @section_keys
+  @function_keys ~w(function configuration permissions comment)
+  @function_configuration_keys ~w(session_argument exposed_as custom_name custom_root_fields response)
+  @function_root_field_keys ~w(function function_aggregate)
+  @function_permission_keys ~w(role)
+  @customization_keys ~w(root_fields type_names naming_convention)
+  @root_fields_keys ~w(namespace prefix suffix)
+  @type_names_keys ~w(prefix suffix)
+
+  @doc """
+  The names of the source settings the reader leaves out of its result when
+  they are empty: customization and its parts, and the sections `Sections`
+  refuses unless empty.
+  """
+  @spec optional_keys() :: [String.t()]
+  def optional_keys,
+    do:
+      Enum.uniq(
+        ["customization" | @customization_keys] ++
+          @root_fields_keys ++ @type_names_keys ++ @section_keys
+      )
+
+  @doc """
+  Raises for a key no parser of a source entry reads, anywhere in it: the
+  source, its connection, customization, functions and tables. The entry's
+  `path` ends with its label. The error names the place, never the key.
+  """
+  @spec known_keys!(map(), Parse.path()) :: :ok
+  def known_keys!(source, path) when is_map(source) do
+    known_keys!(source, @keys, path, "a source")
+    string_keys!(Map.drop(source, ["tables", "functions"]), path)
+    Connection.known_keys!(Map.get(source, "configuration"), path ++ ["configuration"])
+    known_customization!(Map.get(source, "customization"), path ++ ["customization"])
+
+    for {entry, i} <- source |> Map.get("functions") |> maps() |> Enum.with_index() do
+      known_function!(entry, path ++ ["functions", Sections.object_label(entry, "function", i)])
+    end
+
+    for {entry, i} <- source |> Map.get("tables") |> maps() |> Enum.with_index() do
+      Table.known_keys!(entry, path ++ ["tables", Sections.table_label(entry, i)])
+    end
+
+    :ok
+  end
+
+  @doc """
+  `known_keys!/2` for a function entry, which may lack its `function` (a
+  step's value).
+  """
+  @spec known_function!(map(), Parse.path()) :: :ok
+  def known_function!(entry, path) when is_map(entry) do
+    known_keys!(entry, @function_keys, path, "function metadata")
+    string_keys!(entry, path)
+    configuration = Map.get(entry, "configuration")
+    known_keys!(configuration, @function_configuration_keys, path, "function metadata")
+
+    if is_map(configuration),
+      do:
+        known_keys!(
+          Map.get(configuration, "custom_root_fields"),
+          @function_root_field_keys,
+          path,
+          "function metadata"
+        )
+
+    for {permission, i} <- entry |> Map.get("permissions") |> list_or_none() |> Enum.with_index(),
+        do:
+          known_keys!(
+            permission,
+            @function_permission_keys,
+            path ++ ["permissions", to_string(i)],
+            "a function permission"
+          )
+
+    :ok
+  end
+
+  defp list_or_none(values) when is_list(values), do: values
+  defp list_or_none(_values), do: []
+
+  defp known_customization!(customization, path) when is_map(customization) do
+    known_keys!(customization, @customization_keys, path, "source customization")
+
+    known_keys!(
+      Map.get(customization, "root_fields"),
+      @root_fields_keys,
+      path,
+      "source customization"
+    )
+
+    known_keys!(
+      Map.get(customization, "type_names"),
+      @type_names_keys,
+      path,
+      "source customization"
+    )
+  end
+
+  defp known_customization!(_customization, _path), do: :ok
 
   @doc "Parses and serializes the source at `index` of `sources`."
   @spec parse!(term(), non_neg_integer()) :: map()
@@ -142,11 +245,11 @@ defmodule Authzura.Sources.Hasura.Normalize.Source do
     %{}
     |> put_present(
       "root_fields",
-      optional(object, "root_fields", path, &names!(&1, &2, ~w(namespace prefix suffix)))
+      optional(object, "root_fields", path, &names!(&1, &2, @root_fields_keys))
     )
     |> put_present(
       "type_names",
-      optional(object, "type_names", path, &names!(&1, &2, ~w(prefix suffix)))
+      optional(object, "type_names", path, &names!(&1, &2, @type_names_keys))
     )
     |> put_present(
       "naming_convention",

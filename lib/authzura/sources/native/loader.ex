@@ -2,8 +2,8 @@ defmodule Authzura.Sources.Native.Loader do
   @moduledoc false
 
   alias Authzura.Model.{Diagnostic, Permission, Relationship, Snapshot, Table}
-  alias Authzura.Sources.Native
-  alias Authzura.Sources.Native.{Filter, Version}
+  alias Authzura.Native.Policy
+  alias Authzura.Sources.Native.Filter
 
   @operations %{
     "select" => :select,
@@ -21,23 +21,15 @@ defmodule Authzura.Sources.Native.Loader do
 
   @doc "Reads the system partition inside the source transaction."
   @spec read(map()) :: {:ok, map()}
-  def read(%{prefix: prefix} = cfg) do
-    roles = "SELECT id::text, name FROM #{prefix}.roles WHERE is_system"
-
-    relationships = """
-    SELECT table_schema, table_name, name, kind, target_schema, target_table,
-           local_columns, remote_columns
-    FROM #{prefix}.relationships ORDER BY 1, 2, 3
-    """
-
+  def read(cfg) do
     {:ok,
      %{
        refs: refs(cfg),
        roles:
-         Map.new(Native.query!(cfg, roles).rows, fn [id, name] ->
+         Map.new(Policy.system_roles(cfg), fn [id, name] ->
            {id, %{name: name, system?: true}}
          end),
-       relationships: Native.query!(cfg, relationships).rows,
+       relationships: Policy.relationships(cfg),
        functions: functions(cfg),
        permissions: permissions(cfg, :system)
      }}
@@ -45,40 +37,24 @@ defmodule Authzura.Sources.Native.Loader do
 
   @doc "Tracked table references in fingerprint order, with or without grants."
   @spec refs(map()) :: [Table.table_ref()]
-  def refs(%{prefix: prefix} = cfg) do
-    sql = "SELECT table_schema, table_name FROM #{prefix}.tracked_tables ORDER BY 1, 2"
-    Enum.map(Native.query!(cfg, sql).rows, &List.to_tuple/1)
-  end
+  def refs(cfg), do: Enum.map(Policy.tracked_tables(cfg), &List.to_tuple/1)
 
-  defp functions(%{prefix: prefix} = cfg) do
-    sql = """
-    SELECT function_schema, function_name, array_remove(array_agg(role_id::text), NULL)
-    FROM #{prefix}.tracked_functions
-    LEFT JOIN #{prefix}.function_permissions USING (function_schema, function_name)
-    GROUP BY function_schema, function_name
-    """
-
-    Map.new(Native.query!(cfg, sql).rows, fn [schema, name, ids] ->
+  defp functions(cfg) do
+    Map.new(Policy.tracked_functions(cfg), fn [schema, name, ids] ->
       {{schema, name}, MapSet.new(ids)}
     end)
   end
 
   @doc "Reads stored grants for the system partition or a specific system or tenant role."
   @spec permissions(map(), :system | {:system, String.t()} | String.t()) :: [map()]
-  def permissions(cfg, partition) do
-    {sql, params} = permissions_sql(cfg, partition)
-    Enum.map(Native.query!(cfg, sql, params).rows, &stored_permission/1)
-  end
+  def permissions(cfg, partition),
+    do: Enum.map(Policy.permission_rows(cfg, partition), &stored_permission/1)
 
-  # Keep both reads in one statement snapshot, including inside a host transaction.
   @doc false
   @spec base_permissions(map(), String.t(), tuple()) ::
           {:ok, [map()]} | {:error, :stale_permissions}
   def base_permissions(cfg, id, {counter, digest}) do
-    {grants, params} = permissions_sql(cfg, {:system, id})
-    sql = "SELECT v.*, p.* FROM (#{Version.system_sql(cfg)}) v LEFT JOIN (#{grants}) p ON true"
-
-    case Native.query!(cfg, sql, params).rows do
+    case Policy.base_permission_rows(cfg, id) do
       [[^counter, ^digest, nil | _]] ->
         {:ok, []}
 
@@ -89,27 +65,6 @@ defmodule Authzura.Sources.Native.Loader do
         {:error, :stale_permissions}
     end
   end
-
-  defp permissions_sql(%{prefix: prefix}, partition) do
-    {where, params} = partition_filter(partition)
-
-    sql = """
-    SELECT p.role_id::text, p.table_schema, p.table_name, p.operation, p.columns, p.filter::text,
-           p."check"::text, p.presets::text, p.row_limit, p.allow_aggregations, p.root_fields, p.backend_only
-    FROM #{prefix}.permissions p JOIN #{prefix}.roles r ON r.id = p.role_id
-    WHERE #{where} ORDER BY 1, 2, 3, 4
-    """
-
-    {sql, params}
-  end
-
-  defp partition_filter(:system), do: {"r.is_system", []}
-
-  defp partition_filter({:system, id}) when is_binary(id),
-    do: {"r.is_system AND r.id = $1::text::uuid", [id]}
-
-  defp partition_filter(id) when is_binary(id),
-    do: {"NOT r.is_system AND r.id = $1::text::uuid", [id]}
 
   defp stored_permission([
          id,

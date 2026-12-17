@@ -5,6 +5,8 @@ defmodule Authzura.Native.Migration.Runner do
   alias Authzura.DiagnosticFormat
   alias Authzura.Migration.{Error, Steps}
   alias Authzura.Model.Permission
+  alias Authzura.Native.Policy
+  alias Authzura.Native.Policy.Rows
   alias Authzura.Sources.Native
   alias Authzura.Sources.Native.Loader
   alias Authzura.Validator
@@ -35,15 +37,12 @@ defmodule Authzura.Native.Migration.Runner do
     changes = steps |> Enum.map(&parse/1) |> Steps.orient(direction)
     unless Enum.uniq_by(changes, & &1.address) == changes, do: refuse(:invalid_step)
 
-    %{rows: [[previous]]} =
-      Native.query!(cfg, "SELECT current_setting('authzura.system_write',true)")
-
-    Native.query!(cfg, "SET LOCAL authzura.system_write = 'on'")
+    previous = Rows.allow_system_writes(cfg)
     lock_roles(cfg, changes)
     checked = Enum.map(changes, &compare(cfg, &1))
     Enum.each(checked, &apply_step(cfg, &1))
     :ok = validate(source)
-    Native.query!(cfg, "SELECT set_config('authzura.system_write',$1,true)", [previous || "off"])
+    Rows.restore_system_writes(cfg, previous)
     :ok
   rescue
     _ in [PostgresError, EncodeError, JsonEncodeError] -> refuse(:invalid_value)
@@ -64,7 +63,7 @@ defmodule Authzura.Native.Migration.Runner do
   defp normalize(_, :absent), do: :absent
 
   defp normalize({:role, _}, %{"id" => id} = value) do
-    unless Native.role_id?(id), do: refuse(:invalid_value)
+    unless Policy.role_id?(id), do: refuse(:invalid_value)
 
     for key <- ~w(inserted_at updated_at),
         Map.has_key?(value, key),
@@ -79,7 +78,7 @@ defmodule Authzura.Native.Migration.Runner do
   defp normalize({:role, _}, _), do: refuse(:invalid_value)
 
   defp normalize({:permission, _, _, _}, value) when is_map(value) do
-    if Map.has_key?(value, "id") and not Native.role_id?(value["id"]), do: refuse(:invalid_value)
+    if Map.has_key?(value, "id") and not Policy.role_id?(value["id"]), do: refuse(:invalid_value)
     value |> fields(Enum.map(@permission_fields, &Atom.to_string/1)) |> defaults(@defaults)
   end
 
@@ -104,15 +103,11 @@ defmodule Authzura.Native.Migration.Runner do
         _ -> []
       end)
 
-    Native.query!(
-      cfg,
-      "SELECT id FROM #{cfg.prefix}.roles WHERE is_system AND name=ANY($1) ORDER BY id FOR UPDATE",
-      [names]
-    )
+    Rows.lock_system_roles(cfg, names)
   end
 
   defp compare(cfg, %{address: address, from: from} = step) do
-    current = read(cfg, address, " FOR UPDATE")
+    current = read(cfg, address, :for_update)
     # Compare policy, including the system role UUID. Local row identifiers
     # and timestamps travel with drops for restoration but vary by install.
     generated =
@@ -138,53 +133,15 @@ defmodule Authzura.Native.Migration.Runner do
   @spec fetch(module(), tuple()) :: map() | :absent
   @spec fetch(module(), tuple(), keyword()) :: map() | :absent
   def fetch(repo, address, opts \\ []),
-    do: repo |> source_options(opts) |> Native.config() |> read(address, "")
+    do: repo |> source_options(opts) |> Native.config() |> read(address, :none)
 
   defp read(cfg, address, lock) do
-    {table, where, params, implied} = location(cfg, address)
-    sql = "SELECT to_jsonb(t)::text FROM #{cfg.prefix}.#{table} t WHERE #{where}#{lock}"
-
-    case Native.query!(cfg, sql, params).rows do
-      [] -> :absent
-      [[raw]] -> raw |> Loader.decode() |> Map.drop(implied)
+    case Rows.step_row(cfg, address, lock) do
+      :invalid_address -> refuse(:invalid_step)
+      :absent -> :absent
+      {raw, implied} -> raw |> Loader.decode() |> Map.drop(implied)
     end
   end
-
-  defp location(_cfg, {:role, name}) when is_binary(name),
-    do:
-      {"roles", "is_system AND name=$1", [name],
-       ~w(name tenant_id base_role_id base_is_system is_system)}
-
-  defp location(_cfg, {:tracked_table, {schema, table}}),
-    do:
-      {"tracked_tables", "table_schema=$1 AND table_name=$2", [schema, table],
-       ~w(table_schema table_name)}
-
-  defp location(_cfg, {:tracked_function, {schema, name}}),
-    do:
-      {"tracked_functions", "function_schema=$1 AND function_name=$2", [schema, name],
-       ~w(function_schema function_name)}
-
-  defp location(cfg, {:permission, role, {schema, table}, op})
-       when op in [:select, :insert, :update, :delete],
-       do:
-         {"permissions",
-          "table_schema=$1 AND table_name=$2 AND operation=$3 AND role_id=(SELECT id FROM #{cfg.prefix}.roles WHERE is_system AND name=$4)",
-          [schema, table, to_string(op), role], ~w(role_id table_schema table_name operation)}
-
-  defp location(_cfg, {:relationship, {schema, table}, kind, name})
-       when kind in [:object, :array],
-       do:
-         {"relationships", "table_schema=$1 AND table_name=$2 AND kind=$3 AND name=$4",
-          [schema, table, to_string(kind), name], ~w(table_schema table_name kind name)}
-
-  defp location(cfg, {:function_permission, {schema, name}, role}),
-    do:
-      {"function_permissions",
-       "function_schema=$1 AND function_name=$2 AND role_id=(SELECT id FROM #{cfg.prefix}.roles WHERE is_system AND name=$3)",
-       [schema, name, role], ~w(function_schema function_name role_id role_is_system)}
-
-  defp location(_cfg, _), do: refuse(:invalid_step)
 
   defp apply_step(_, %{from: same, to: same}), do: :ok
 
@@ -196,27 +153,9 @@ defmodule Authzura.Native.Migration.Runner do
   defp apply_step(cfg, %{address: {:role, name}, from: old, to: value}) do
     if old != :absent and old["id"] != value["id"], do: refuse(:invalid_value)
 
-    sql =
-      if old == :absent do
-        """
-        INSERT INTO #{cfg.prefix}.roles (name,id,is_system,description,lock_version,inserted_at,updated_at)
-        VALUES ($1,$2::text::uuid,true,$3,$4,coalesce($5::text::timestamptz,now()),coalesce($6::text::timestamptz,now()))
-        """
-      else
-        """
-        UPDATE #{cfg.prefix}.roles SET description=$3,lock_version=$4,inserted_at=$5::text::timestamptz,
-          updated_at=$6::text::timestamptz WHERE name=$1 AND is_system AND id=$2::text::uuid
-        """
-      end
-
-    Native.query!(cfg, sql, [
-      name,
-      value["id"],
-      value["description"],
-      value["lock_version"],
-      value["inserted_at"],
-      value["updated_at"]
-    ])
+    if old == :absent,
+      do: Rows.insert_system_role!(cfg, name, value),
+      else: Rows.update_system_role!(cfg, name, value)
   end
 
   defp apply_step(cfg, %{address: address, from: old, to: value}) do
@@ -225,50 +164,25 @@ defmodule Authzura.Native.Migration.Runner do
   end
 
   defp remove(cfg, address) do
-    {table, where, params, _} = location(cfg, address)
-    Native.query!(cfg, "DELETE FROM #{cfg.prefix}.#{table} WHERE #{where}", params)
+    if Rows.delete_step(cfg, address) == :invalid_address, do: refuse(:invalid_step)
   end
 
   defp insert(cfg, {:tracked_table, {schema, name}}, _),
-    do:
-      Native.query!(cfg, "INSERT INTO #{cfg.prefix}.tracked_tables VALUES ($1,$2)", [schema, name])
+    do: Rows.insert_tracked_table!(cfg, schema, name)
 
   defp insert(cfg, {:tracked_function, {schema, name}}, _),
-    do:
-      Native.query!(cfg, "INSERT INTO #{cfg.prefix}.tracked_functions VALUES ($1,$2)", [
-        schema,
-        name
-      ])
+    do: Rows.insert_tracked_function!(cfg, schema, name)
 
   defp insert(cfg, {:function_permission, {schema, name}, role}, _),
-    do:
-      Native.query!(
-        cfg,
-        "INSERT INTO #{cfg.prefix}.function_permissions (function_schema,function_name,role_id) VALUES ($1,$2,$3::text::uuid)",
-        [schema, name, role_id(cfg, role)]
-      )
+    do: Rows.insert_function_permission!(cfg, schema, name, role_id(cfg, role))
 
-  defp insert(cfg, {:relationship, {schema, table}, kind, name}, value) do
-    Native.query!(
-      cfg,
-      "INSERT INTO #{cfg.prefix}.relationships VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
-      [
-        schema,
-        table,
-        name,
-        to_string(kind),
-        value["target_schema"],
-        value["target_table"],
-        value["local_columns"],
-        value["remote_columns"]
-      ]
-    )
-  end
+  defp insert(cfg, {:relationship, ref, kind, name}, value),
+    do: Rows.insert_relationship!(cfg, ref, kind, name, value)
 
   defp insert(cfg, {:permission, role, ref, op}, value) do
     fields = Map.new(@permission_fields, &{&1, value[Atom.to_string(&1)]})
 
-    Native.insert_permission!(
+    Policy.insert_permission!(
       cfg,
       role_id(cfg, role),
       Map.merge(fields, %{table: ref, operation: op})
@@ -276,7 +190,7 @@ defmodule Authzura.Native.Migration.Runner do
   end
 
   defp role_id(cfg, role) do
-    case read(cfg, {:role, role}, "") do
+    case read(cfg, {:role, role}, :none) do
       %{"id" => id} -> id
       :absent -> refuse(:missing_parent)
     end
@@ -303,66 +217,34 @@ defmodule Authzura.Native.Migration.Runner do
   defp category(key), do: key
 
   defp dependencies(cfg, {:role, name}) do
-    sql = """
-    SELECT EXISTS (SELECT FROM #{cfg.prefix}.user_roles WHERE role_id=r.id),
-           EXISTS (SELECT FROM #{cfg.prefix}.roles WHERE base_role_id=r.id)
-    FROM #{cfg.prefix}.roles r WHERE is_system AND name=$1
-    """
-
-    blocked =
-      case Native.query!(cfg, sql, [name]).rows do
-        [[false, false]] -> []
-        [] -> []
-        _ -> ["assignments or tenant roles"]
-      end
+    blocked = if Rows.role_referenced?(cfg, name), do: ["assignments or tenant roles"], else: []
 
     blocked ++
-      permissions(cfg, "r.name=$1 AND r.is_system", [name]) ++ functions(cfg, "r.name=$1", [name])
+      permissions(Rows.role_permissions(cfg, name)) ++
+      functions(Rows.role_function_grants(cfg, name))
   end
 
   defp dependencies(cfg, {:tracked_table, {schema, table}}) do
-    sql = """
-    SELECT table_schema,table_name,kind,name FROM #{cfg.prefix}.relationships
-    WHERE (table_schema=$1 AND table_name=$2) OR (target_schema=$1 AND target_table=$2)
-    ORDER BY 1,2,3,4
-    """
-
-    params = [schema, table]
-
     relationships =
-      for [s, t, kind, name] <- Native.query!(cfg, sql, params).rows,
+      for [s, t, kind, name] <- Rows.table_relationships(cfg, schema, table),
           do: {:relationship, {s, t}, Loader.kind(kind), name}
 
-    permissions(cfg, "p.table_schema=$1 AND p.table_name=$2", params) ++ relationships
+    permissions(Rows.table_permissions(cfg, schema, table)) ++ relationships
   end
 
   defp dependencies(cfg, {:tracked_function, {schema, name}}),
-    do: functions(cfg, "p.function_schema=$1 AND p.function_name=$2", [schema, name])
+    do: functions(Rows.function_grants(cfg, schema, name))
 
   defp dependencies(_, _), do: []
 
-  defp permissions(cfg, where, params) do
-    sql = """
-    SELECT CASE WHEN r.is_system THEN r.name END, table_schema, table_name, operation
-    FROM #{cfg.prefix}.permissions p JOIN #{cfg.prefix}.roles r ON r.id=p.role_id
-    WHERE #{where} ORDER BY 1,2,3,4
-    """
-
-    Enum.map(Native.query!(cfg, sql, params).rows, fn
+  defp permissions(rows) do
+    Enum.map(rows, fn
       [nil, _, _, _] -> "tenant permissions"
       [role, s, t, operation] -> {:permission, role, {s, t}, Loader.operation(operation)}
     end)
   end
 
-  defp functions(cfg, where, params) do
-    sql = """
-    SELECT function_schema,function_name,r.name FROM #{cfg.prefix}.function_permissions p
-    JOIN #{cfg.prefix}.roles r ON r.id=p.role_id WHERE #{where} ORDER BY 1,2,3
-    """
-
-    for [s, f, role] <- Native.query!(cfg, sql, params).rows,
-        do: {:function_permission, {s, f}, role}
-  end
+  defp functions(rows), do: for([s, f, role] <- rows, do: {:function_permission, {s, f}, role})
 
   defp validate(source) do
     with {:ok, snapshot} <- Native.load_current_transaction(source),

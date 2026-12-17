@@ -18,15 +18,78 @@ defmodule Authzura.Sources.Hasura.Normalize.Table do
   @root_fields ~w(select select_by_pk select_aggregate select_stream insert insert_one
                   update update_by_pk update_many delete delete_by_pk)
 
+  # The keys of the table's own parts that `configuration!/2` and
+  # `computed_fields!/2` read (`Cache.hs:900-922`, `Metadata.hs:105-114`).
+  @configuration_keys ~w(custom_root_fields custom_column_names column_config custom_name comment)
+  @column_config_keys ~w(custom_name comment)
+  @root_field_keys ~w(name comment)
+  @computed_field_keys ~w(name definition comment)
+  @computed_definition_keys ~w(function table_argument session_argument)
+
+  @doc """
+  Raises for a key no parser of a table entry reads, anywhere in it: the
+  table, its configuration, computed fields, relationships and permissions.
+  The entry may lack its `table` (a step's value), and `path` ends with its
+  label. The error names the place, never the key.
+  """
+  @spec known_keys!(map(), Parse.path()) :: :ok
+  def known_keys!(table, path) when is_map(table) do
+    known_keys!(table, @keys, path, "table metadata")
+    known_configuration!(Map.get(table, "configuration"), path ++ ["configuration"])
+    string_keys!(Map.take(table, ["configuration", "computed_fields"]), path)
+
+    for %{"name" => name} = field <- maps(Map.get(table, "computed_fields")) do
+      at = path ++ ["computed_fields", name]
+      known_keys!(field, @computed_field_keys, at, "a computed field")
+      known_keys!(Map.get(field, "definition"), @computed_definition_keys, at, "a computed field")
+    end
+
+    Relationship.known_keys!(table, path)
+    Permission.known_keys!(table, path)
+  end
+
+  defp known_configuration!(configuration, path) when is_map(configuration) do
+    known_keys!(configuration, @configuration_keys, path, "table configuration")
+
+    known_keys!(
+      Map.get(configuration, "custom_root_fields"),
+      @root_fields,
+      path ++ ["custom_root_fields"],
+      "table configuration"
+    )
+
+    for {key, root_field} <- as_map(Map.get(configuration, "custom_root_fields")) do
+      known_keys!(
+        root_field,
+        @root_field_keys,
+        path ++ ["custom_root_fields", to_string(key)],
+        "table configuration"
+      )
+    end
+
+    for {column, config} <- as_map(Map.get(configuration, "column_config")) do
+      known_keys!(
+        config,
+        @column_config_keys,
+        path ++ ["column_config", to_string(column)],
+        "table configuration"
+      )
+    end
+
+    :ok
+  end
+
+  defp known_configuration!(_configuration, _path), do: :ok
+
+  defp as_map(%{__struct__: _}), do: %{}
+  defp as_map(%{} = value), do: value
+  defp as_map(_value), do: %{}
+
   @doc "Parses and serializes one table entry; `path` ends with the entry's label."
   @spec parse!(term(), Parse.path()) :: map()
   def parse!(value, path) do
     object = object!(value, path)
-
-    case Map.keys(object) -- @keys do
-      [] -> :ok
-      _unexpected -> invalid!(path, "unexpected keys in table metadata")
-    end
+    known_keys!(object, @keys, path, "table metadata")
 
     %{"table" => required!(object, "table", path, &qualified!/2)}
     |> put_true("is_enum", optional(object, "is_enum", path, &boolean!/2, false))

@@ -76,6 +76,66 @@ defmodule Mix.Tasks.Authzura.Gen.MetadataMigrationTest do
     end
   end
 
+  describe "a value that holds a secret" do
+    defp url_path,
+      do: ["sources", Access.at(0), "configuration", "connection_info", "database_url"]
+
+    defp users_path, do: ["sources", Access.at(0), "tables", Access.at(2), "delete_permissions"]
+
+    defp with_secrets do
+      document = put_in(V.stored(), url_path(), "postgres://app:marker_value@db/app")
+
+      guarded = [
+        %{
+          "role" => "guard",
+          "permission" => %{
+            "filter" => %{},
+            "validate_input" => %{
+              "type" => "http",
+              "definition" => %{
+                "url" => "https://host/validate",
+                "headers" => [%{"name" => "x-key", "value" => "marker_value"}],
+                "timeout" => 10,
+                "forward_client_headers" => false
+              }
+            }
+          }
+        }
+      ]
+
+      document = put_in(document, users_path(), guarded)
+      HasuraFixture.put_metadata!(Repo, document, 9)
+      document
+    end
+
+    test "the source is refused, with the way out and without the value" do
+      with_secrets()
+      igniter = generate("copy_source", ["--source", "default"])
+
+      igniter = MigrationHelpers.refused(igniter, ~r/^refused: .*credential inline/)
+      assert Enum.any?(igniter.issues, &(&1 =~ ~s|System.fetch_env!("NAME")|))
+      refute Enum.any?(igniter.issues, &(&1 =~ "marker_value"))
+    end
+
+    test "a permission with an inline header is refused, with and without --drop" do
+      with_secrets()
+
+      for flags <- [[], ["--drop"]] do
+        igniter =
+          generate("copy_guard", ["--permission", "public.users:delete:guard"] ++ flags)
+
+        igniter = MigrationHelpers.refused(igniter, ~r/^refused: .*credential inline/)
+        refute Enum.any?(igniter.issues, &(&1 =~ "marker_value"))
+      end
+    end
+
+    test "an address whose value holds none is generated, whatever else is stored" do
+      with_secrets()
+      igniter = generate("touch_select", ["--permission", "public.articles:select:user"])
+      refute source(igniter) =~ "marker_value"
+    end
+  end
+
   describe "no address" do
     test "writes an empty transition that runs" do
       igniter = generate("fill_me_in", [])
@@ -119,6 +179,30 @@ defmodule Mix.Tasks.Authzura.Gen.MetadataMigrationTest do
       before = document()
       migration = compile(igniter)
       assert :ok = up(migration)
+      assert :ok = down(migration)
+      assert before == document()
+    end
+
+    test "new function permissions take the next indexes, so the migration runs down" do
+      igniter =
+        generate("grant_search", [
+          "--function-permission",
+          "public.search:c",
+          "--function-permission",
+          "public.search:d"
+        ])
+
+      assert [{path, content}] = created(igniter)
+      assert content =~ "at: 2"
+      assert content =~ "at: 3"
+      assert content =~ ~r/# .*to: .*fill/i
+
+      filled = String.replace(content, "to: :absent", "to: %{}")
+      migration = MigrationHelpers.compile!(Repo, path, filled)
+
+      before = document()
+      assert :ok = up(migration)
+      refute before == document()
       assert :ok = down(migration)
       assert before == document()
     end
@@ -336,6 +420,90 @@ defmodule Mix.Tasks.Authzura.Gen.MetadataMigrationTest do
       assert :ok = up(migration)
       assert :ok = down(migration)
       assert before == document()
+    end
+
+    test "a malformed stored document refuses, with and without --drop" do
+      source = ["sources", Access.at(0)]
+
+      for malformed <- [
+            ["marker_value"],
+            "marker_value",
+            %{"version" => 3, "sources" => "marker_value"},
+            put_in(V.stored(), source ++ ["tables"], "marker_value"),
+            V.stored_with_unknown_key(),
+            update_in(V.stored(), source ++ ["tables"], &(&1 ++ ["marker_value"])),
+            Map.update!(V.stored(), "sources", fn [source] ->
+              [source, %{source | "tables" => []}]
+            end)
+          ],
+          flags <- [[], ["--drop"]] do
+        Repo.query!("UPDATE hdb_catalog.hdb_metadata SET metadata = $1", [malformed])
+
+        igniter =
+          "drop_users"
+          |> generate(["--permission", "public.users:select:auditor"] ++ flags)
+          |> MigrationHelpers.refused(~r/^refused: the stored metadata is not well formed/)
+
+        refute Enum.any?(igniter.issues, &(&1 =~ "marker_value"))
+      end
+    end
+
+    test "a stored table with an event trigger refuses without showing its credentials" do
+      secret = "fake-header-secret"
+
+      trigger = %{
+        "name" => "notify",
+        "definition" => %{"enable_manual" => false, "insert" => %{"columns" => "*"}},
+        "retry_conf" => %{"num_retries" => 0, "interval_sec" => 10, "timeout_sec" => 60},
+        "webhook" => "https://hooks.example.test/notify",
+        "headers" => [%{"name" => "X-Token", "value" => secret}]
+      }
+
+      stored =
+        update_in(V.stored(), ["sources", Access.at(0), "tables", Access.at(0)], fn table ->
+          Map.put(table, "event_triggers", [trigger])
+        end)
+
+      Repo.query!("UPDATE hdb_catalog.hdb_metadata SET metadata = $1", [stored])
+
+      for flags <- [["--table", "public.articles"], ["--table", "public.articles", "--drop"]] do
+        igniter =
+          "touch_articles"
+          |> generate(flags)
+          |> MigrationHelpers.refused(~r/^refused: the stored metadata is not well formed/)
+
+        refute Enum.any?(igniter.issues, &(&1 =~ secret))
+        assert created(igniter) == []
+      end
+    end
+
+    test "an object stored more than once, or under a parent stored more than once, refuses" do
+      source = ["sources", Access.at(0)]
+      article_role = fn entries -> entries ++ [hd(entries)] end
+
+      for {stored, flag, value} <-
+            [
+              {update_in(
+                 V.stored(),
+                 source ++ ["tables", Access.at(0), "select_permissions"],
+                 article_role
+               ), "--permission", "public.articles:select:user"},
+              {update_in(V.stored(), source ++ ["tables"], &(&1 ++ [hd(&1)])), "--permission",
+               "public.articles:select:editor"},
+              {update_in(V.stored(), source ++ ["tables"], &(&1 ++ [hd(&1)])), "--table",
+               "public.articles"},
+              {update_in(
+                 V.stored(),
+                 source ++ ["functions", Access.at(0), "permissions"],
+                 article_role
+               ), "--function-permission", "public.search:b"}
+            ] do
+        Repo.query!("UPDATE hdb_catalog.hdb_metadata SET metadata = $1", [stored])
+
+        "twice"
+        |> generate([flag, value])
+        |> MigrationHelpers.refused(~r/^refused: .*stored more than once/)
+      end
     end
 
     test "an absent object, a source and no address refuse" do

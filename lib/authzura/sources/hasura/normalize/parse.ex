@@ -10,6 +10,8 @@ defmodule Authzura.Sources.Hasura.Normalize.Parse do
 
   @type path :: [String.t()]
 
+  @qualified_keys ~w(schema name)
+
   # GraphQL names (`Language.GraphQL.Draft.Syntax.mkName`).
   @gql_name ~r/\A[_A-Za-z][_0-9A-Za-z]*\z/
 
@@ -40,8 +42,56 @@ defmodule Authzura.Sources.Hasura.Normalize.Parse do
 
   @doc false
   @spec object!(term(), path()) :: map()
+  def object!(%{__struct__: _}, path), do: invalid!(path, "expected plain JSON values")
   def object!(value, _path) when is_map(value), do: value
   def object!(_value, path), do: invalid!(path, "expected an object")
+
+  @doc """
+  Raises, naming no key, when `object` (a `what`) has a key that is not one of
+  `keys`. A value that is not an object has no keys; the parser of that place
+  refuses it.
+  """
+  @spec known_keys!(term(), [String.t()], path(), String.t()) :: :ok
+  def known_keys!(object, keys, path, what) when is_map(object) do
+    if Map.keys(object) -- keys == [],
+      do: :ok,
+      else: invalid!(path, "unexpected keys in #{what}")
+  end
+
+  def known_keys!(_object, _keys, _path, _what), do: :ok
+
+  @doc "The objects among `values` when it is a list; none otherwise."
+  @spec maps(term()) :: [map()]
+  def maps(values) when is_list(values), do: Enum.filter(values, &is_map/1)
+  def maps(_values), do: []
+
+  @doc """
+  Raises, naming no key, at the first key below `value` that is not a string
+  and at the first struct, which JSON does not hold. JSON has only string
+  keys, so an atom or number key is a mistake the engine would never read the
+  way it is written.
+  """
+  @spec string_keys!(term(), path()) :: :ok
+  def string_keys!(%{__struct__: _} = _value, path),
+    do: invalid!(path, "expected plain JSON values")
+
+  def string_keys!(%{} = value, path) do
+    for {key, inner} <- value do
+      if is_binary(key),
+        do: string_keys!(inner, path ++ [key]),
+        else: invalid!(path, "keys must be strings")
+    end
+
+    :ok
+  end
+
+  def string_keys!(values, path) when is_list(values) do
+    values
+    |> Enum.with_index()
+    |> Enum.each(fn {value, i} -> string_keys!(value, path ++ [to_string(i)]) end)
+  end
+
+  def string_keys!(_value, _path), do: :ok
 
   @doc "`.:` - the key must be present; its value goes to `parse`."
   @spec required!(map(), String.t(), path(), (term(), path() -> term())) :: term()
@@ -117,10 +167,13 @@ defmodule Authzura.Sources.Hasura.Normalize.Parse do
   @doc """
   A Postgres `QualifiedObject` (`Hasura/Backends/Postgres/SQL/Types.hs:290-300`):
   a bare string is a name in `public`, an object has `name` and an optional
-  `schema` defaulting to `public`. Serialized as `{schema, name}`.
+  `schema` defaulting to `public`. Any other key refuses, so a misspelt
+  `schema` cannot fall back to `public`. Serialized as `{schema, name}`.
   """
   @spec qualified!(term(), path()) :: map()
   def qualified!(value, path) do
+    known_keys!(value, @qualified_keys, path, "an object name")
+
     case identity(value) do
       {:ok, {schema, name}} -> %{"schema" => schema, "name" => name}
       :error -> invalid!(path, "expected a string or an object with name")

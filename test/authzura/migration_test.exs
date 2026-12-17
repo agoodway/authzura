@@ -265,6 +265,54 @@ defmodule Authzura.MigrationTest.Migrations do
     def change, do: replace_permission("public.users", :select, "user", from: :absent, to: %{})
   end
 
+  defmodule NoTransactionSqlFirst do
+    use Ecto.Migration
+    use Authzura.Migration
+
+    @disable_ddl_transaction true
+
+    def up do
+      execute("CREATE TABLE public.migration_probe (id bigint)")
+      replace_permission("public.users", :select, "user", from: :absent, to: V.select(["id"]))
+    end
+
+    def down do
+      execute("DROP TABLE public.migration_probe")
+      replace_permission("public.users", :select, "user", from: V.select(["id"]), to: :absent)
+    end
+  end
+
+  defmodule NoTransactionSqlFirstChange do
+    use Ecto.Migration
+    use Authzura.Migration
+
+    @disable_ddl_transaction true
+
+    def change do
+      execute(
+        "CREATE TABLE public.migration_probe (id bigint)",
+        "DROP TABLE public.migration_probe"
+      )
+
+      replace_permission("public.users", :select, "user", from: :absent, to: V.select(["id"]))
+    end
+  end
+
+  defmodule UpAndDown do
+    use Ecto.Migration
+    use Authzura.Migration
+
+    def up do
+      execute("CREATE TABLE public.migration_probe (id bigint)")
+      replace_permission("public.users", :select, "user", from: :absent, to: V.select(["id"]))
+    end
+
+    def down do
+      replace_permission("public.users", :select, "user", from: V.select(["id"]), to: :absent)
+      execute("DROP TABLE public.migration_probe")
+    end
+  end
+
   defmodule HandEdited do
     use Ecto.Migration
     use Authzura.Migration
@@ -420,7 +468,10 @@ defmodule Authzura.MigrationTest do
     M.LockedWrite => 20_261_203_000_025,
     M.ComputedField => 20_261_203_000_026,
     M.EmptyValues => 20_261_203_000_027,
-    M.DefaultLockTimeout => 20_261_203_000_028
+    M.DefaultLockTimeout => 20_261_203_000_028,
+    M.NoTransactionSqlFirst => 20_261_203_000_029,
+    M.NoTransactionSqlFirstChange => 20_261_203_000_030,
+    M.UpAndDown => 20_261_203_000_031
   }
 
   defp version(module), do: Map.fetch!(@versions, module)
@@ -429,6 +480,18 @@ defmodule Authzura.MigrationTest do
   defp down(module), do: MigrationHelpers.down(Repo, {version(module), module})
 
   defp stored, do: HasuraFixture.stored!(Repo)
+
+  defp probe_exists? do
+    %{rows: [[exists]]} = Repo.query!("SELECT to_regclass('public.migration_probe') IS NOT NULL")
+    exists
+  end
+
+  defp recorded?(module) do
+    %{rows: [[count]]} =
+      Repo.query!("SELECT count(*) FROM schema_migrations WHERE version = $1", [version(module)])
+
+    count > 0
+  end
 
   # A trigger on the metadata row that records the `lock_timeout` a write
   # runs under in the transaction-local setting
@@ -479,6 +542,97 @@ defmodule Authzura.MigrationTest do
     error = assert_raise Migration.Error, fun
     assert error.kind == kind
     error
+  end
+
+  describe "a table stored more than once" do
+    @short "users"
+    @long %{"schema" => "public", "name" => "users"}
+
+    for {order, names} <- [
+          {"short then long", [@short, @long]},
+          {"long then short", [@long, @short]},
+          {"long then long", [@long, @long]}
+        ] do
+      test "refuses to drop its grant and stores nothing: #{order}" do
+        document =
+          update_in(V.stored(), ["sources", Access.at(0), "tables"], fn tables ->
+            {[users], others} = Enum.split_with(tables, &(&1["table"]["name"] == "users"))
+            others ++ Enum.map(unquote(Macro.escape(names)), &%{users | "table" => &1})
+          end)
+
+        HasuraFixture.put_metadata!(Repo, document, 4)
+
+        error = refused(:mismatch, fn -> up(M.DropPermission) end)
+        assert error.message =~ "source default, table public.users is stored more than once"
+        assert {document, 4} == stored()
+      end
+    end
+  end
+
+  describe "a stored entry that is not an object" do
+    for {place, path} <- [
+          {"a permission", ["sources", 0, "tables", 2, "select_permissions"]},
+          {"a table", ["sources", 0, "tables"]}
+        ],
+        module <- [M.DropPermission, M.CreatePermission] do
+      test "after #{place} refuses #{inspect(module)}, showing nothing stored" do
+        path = Enum.map(unquote(path), &if(is_integer(&1), do: Access.at(&1), else: &1))
+        document = update_in(V.stored(), path, &(&1 ++ ["marker_value"]))
+        HasuraFixture.put_metadata!(Repo, document, 4)
+
+        error = refused(:invalid_value, fn -> up(unquote(module)) end)
+        refute error.message =~ "marker_value"
+        assert {document, 4} == stored()
+      end
+    end
+  end
+
+  describe "the shape of the stored document" do
+    for {shape, document, path} <- [
+          {"a document that is a list", ["marker_value"], "document"},
+          {"a document that is a string", "marker_value", "document"},
+          {"sources that are text", %{"version" => 3, "sources" => "marker_value"}, "sources"},
+          {"tables that are text",
+           put_in(V.stored(), ["sources", Access.at(0), "tables"], "marker_value"),
+           "sources.0.tables"}
+        ],
+        {direction, run} <- [up: :up, down: :down] do
+      test "#{shape} refuses on #{direction}, naming only the path" do
+        document = unquote(Macro.escape(document))
+        if unquote(direction) == :down, do: assert(:ok = up(M.DropPermission))
+        Repo.query!("UPDATE hdb_catalog.hdb_metadata SET metadata = $1", [document])
+        {_document, version} = stored()
+
+        error = refused(:invalid_value, fn -> unquote(run)(M.DropPermission) end)
+        assert error.message =~ "invalid (stored): #{unquote(path)} (expected"
+        refute error.message =~ "marker_value"
+        assert {document, version} == stored()
+      end
+    end
+
+    test "null lists read as absent, and steps run in both directions" do
+      document =
+        update_in(V.stored(), ["sources", Access.at(0)], fn source ->
+          tables =
+            Enum.map(source["tables"], &Map.merge(%{"insert_permissions" => nil}, &1))
+
+          %{source | "tables" => tables, "functions" => nil}
+        end)
+
+      HasuraFixture.put_metadata!(Repo, document, 1)
+      round_trip(M.DropPermission)
+    end
+
+    test "an empty document and no row hold no parent for the step" do
+      HasuraFixture.put_metadata!(Repo, %{}, 1)
+      assert refused(:missing_parent, fn -> up(M.DropPermission) end)
+
+      HasuraFixture.reset_catalog!(Repo)
+      assert refused(:missing_parent, fn -> up(M.DropPermission) end)
+
+      HasuraFixture.drop_catalog!(Repo)
+      assert refused(:missing_parent, fn -> up(M.DropPermission) end)
+    end
   end
 
   describe "wrappers round trip" do
@@ -639,6 +793,16 @@ defmodule Authzura.MigrationTest do
       assert {V.stored(), 5} == stored()
     end
 
+    test "SQL and steps in up/0 and down/0 run and roll back in order" do
+      assert :ok = up(M.UpAndDown)
+      assert probe_exists?()
+      assert {_document, 2} = stored()
+
+      assert :ok = down(M.UpAndDown)
+      refute probe_exists?()
+      assert {V.stored(), 3} == stored()
+    end
+
     test "a grant on a missing column refuses and writes nothing" do
       error = refused(:denied, fn -> up(M.GrantMissingColumn) end)
       assert error.message =~ "denied"
@@ -667,6 +831,28 @@ defmodule Authzura.MigrationTest do
       # A catalog without hdb_metadata fails any read of the row.
       Repo.query!("DROP TABLE hdb_catalog.hdb_metadata")
       refused(:no_transaction, fn -> up(M.NoTransaction) end)
+    end
+
+    test "a nontransactional migration with SQL first commits and records nothing on up" do
+      for module <- [M.NoTransactionSqlFirst, M.NoTransactionSqlFirstChange] do
+        refused(:no_transaction, fn -> up(module) end)
+        assert {V.stored(), 1} == stored()
+        refute probe_exists?()
+        refute recorded?(module)
+      end
+    end
+
+    test "a nontransactional migration with SQL first commits and records nothing on down" do
+      Repo.query!("CREATE TABLE public.migration_probe (id bigint)")
+
+      Repo.query!("INSERT INTO schema_migrations (version, inserted_at) VALUES ($1, now())", [
+        version(M.NoTransactionSqlFirst)
+      ])
+
+      refused(:no_transaction, fn -> down(M.NoTransactionSqlFirst) end)
+      assert {V.stored(), 1} == stored()
+      assert probe_exists?()
+      assert recorded?(M.NoTransactionSqlFirst)
     end
 
     test "a step addressing another source refuses" do

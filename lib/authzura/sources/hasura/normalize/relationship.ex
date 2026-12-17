@@ -8,6 +8,39 @@ defmodule Authzura.Sources.Hasura.Normalize.Relationship do
 
   alias Authzura.Sources.Hasura.Normalize.Parse
 
+  # The keys the parsers below read; the engine ignores any other
+  # (`Local.hs:47-68`, `128-152`, `180-191`, `289-357`).
+  @keys ~w(name using comment)
+  @using_keys ~w(foreign_key_constraint_on manual_configuration)
+  @foreign_key_keys ~w(table column columns)
+  @manual_keys ~w(remote_table remote_native_query column_mapping insertion_order)
+
+  @doc """
+  Raises for a key no parser here reads, in any relationship of `table`, an
+  entry `Table.parse!/2` accepts whose label ends `path`. The error names the
+  place, never the key.
+  """
+  @spec known_keys!(map(), Parse.path()) :: :ok
+  def known_keys!(table, path) do
+    for key <- ["object_relationships", "array_relationships"],
+        %{"name" => name} = rel <- maps(Map.get(table, key)) do
+      at = path ++ [key, name]
+      known_keys!(rel, @keys, at, "a relationship")
+      known_using!(Map.get(rel, "using"), at ++ ["using"])
+      string_keys!(rel, at)
+    end
+
+    :ok
+  end
+
+  defp known_using!(using, path) when is_map(using) do
+    known_keys!(using, @using_keys, path, "a relationship")
+    known_keys!(using["foreign_key_constraint_on"], @foreign_key_keys, path, "a relationship")
+    known_keys!(using["manual_configuration"], @manual_keys, path, "a relationship")
+  end
+
+  defp known_using!(_using, _path), do: :ok
+
   @doc """
   The `:object` or `:array` relationships of a table entry under `key`:
   `RelDef` (`Local.hs:47-68`), names unique per list and sorted by name.

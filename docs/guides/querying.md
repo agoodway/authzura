@@ -7,10 +7,13 @@ The examples use a `session` built as in [Sessions and JWT](#sessions-and-jwt).
 
 ## Sessions and JWT
 
-For the [native source](native.md#resolve-every-request), resolve each
-request with `Authzura.Assignments.session/2` in table mode. In claims mode,
-supply a system role name or a tenant role ID with its tenant. The following
-examples use the default Hasura source.
+By default, resolve each request with `Authzura.Assignments.session/2`; see
+[Resolve every request](native.md#resolve-every-request). In claims mode,
+supply a system role name or a tenant role ID with its tenant.
+
+The examples in this guide run against the [Hasura adapter](hasura.md), so they
+use its session variables and operators. The read functions are the same for both
+sources.
 
 An `Authzura.Session` is one resolved role plus its `x-hasura-*` variables.
 Build it from whatever your request pipeline already authenticated:

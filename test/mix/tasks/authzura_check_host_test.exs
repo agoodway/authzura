@@ -101,19 +101,18 @@ defmodule Mix.Tasks.Authzura.CheckHostTest do
       assert output =~ "unchanged at resource_version 1\n"
       assert status == 0
 
-      # `hdb_catalog` without `hdb_metadata` is a partial catalog the writer refuses.
-      HasuraFixture.drop_catalog!(Repo)
-      Repo.query!("CREATE SCHEMA hdb_catalog")
+      # `hdb_version` without `hdb_metadata` is a partial catalog the writer refuses.
+      HasuraFixture.empty_catalog!(Repo)
+      Repo.query!("CREATE TABLE hdb_catalog.hdb_version (version text NOT NULL)")
 
       {output, status} = release_eval(@host_yaml_release, "HostApp.Release.apply_metadata()")
-      assert output =~ "refused: hdb_catalog exists but has no hdb_metadata table"
+      assert output =~ "refused: hdb_catalog has no hdb_metadata table but holds other objects"
       assert status == 1
     end
   end
 
   defp reset_catalog! do
-    HasuraFixture.reset_catalog!(Repo)
-    on_exit(fn -> HasuraFixture.reset_catalog!(Repo) end)
+    HasuraFixture.isolate_catalog!(Repo)
   end
 
   defp release_eval(release, expression) do

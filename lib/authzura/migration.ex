@@ -46,7 +46,8 @@ defmodule Authzura.Migration do
   Limits:
 
     * the migration must run in a transaction; `@disable_ddl_transaction`
-      is refused;
+      is refused when a helper is called, before any earlier command of the
+      migration runs;
     * the metadata repo and the data repo are the migration's repo;
     * steps address one source, `config :authzura, metadata_source:`
       (default `"default"`), and no other source may hold tables or
@@ -59,6 +60,14 @@ defmodule Authzura.Migration do
   """
 
   alias Authzura.Sources.Hasura.MigrationRunner
+
+  @baseline_options NimbleOptions.new!(
+                      create: [
+                        type: :boolean,
+                        default: true,
+                        doc: "Whether the baseline may write metadata and create the catalog."
+                      ]
+                    )
 
   @typedoc "A table or function: `\"schema.name\"` or `{schema, name}`."
   @type qualified :: String.t() | {String.t(), String.t()}
@@ -73,6 +82,7 @@ defmodule Authzura.Migration do
         only: [
           transition: 1,
           baseline: 1,
+          baseline: 2,
           replace_source: 2,
           replace_table: 2,
           replace_permission: 4,
@@ -103,6 +113,7 @@ defmodule Authzura.Migration do
 
   defp transition(steps, source) do
     steps = Enum.map(steps, &resolve_step/1)
+    MigrationRunner.in_transaction!(Ecto.Migration.repo())
 
     Ecto.Migration.execute(
       fn -> MigrationRunner.run(Ecto.Migration.repo(), steps, :up, source) end,
@@ -116,23 +127,43 @@ defmodule Authzura.Migration do
 
     * Up on a database whose stored metadata already equals the result writes
       nothing and logs "metadata already matches the baseline".
-    * Up on a database with no metadata row, or no `hdb_catalog`, validates
-      the result, bootstraps the catalog if needed and writes.
+    * Up on a database with no metadata row, no `hdb_catalog`, or an
+      `hdb_catalog` schema that holds none of the catalog's objects,
+      validates the result, bootstraps the catalog if needed and writes.
     * Up on the row Hasura seeds when it boots on an empty database does the
       same: a row with no tables, functions or other sections, whose every
       source is the baseline's source of the same name or Hasura's default
       `default` source.
     * Up on any other stored metadata raises `Authzura.Migration.Error`
       naming the first differing address, never a value.
+    * Up on a catalog that cannot be read raises one of kind `:catalog`: a
+      partial catalog, another `hdb_version`, more than one metadata row, or
+      a row whose id is not 1.
     * Down raises `Ecto.MigrationError`.
+
+  With `create: false`, stored metadata equal to the result is the only state
+  up accepts, and it logs the same line. No stored metadata raises an error of
+  kind `:missing_parent`, and any other stored metadata, the row Hasura seeds
+  included, one of kind `:mismatch`. The baseline reads the row under an
+  `EXCLUSIVE` lock on `hdb_catalog.hdb_metadata`, held to the end of the
+  migration's transaction, so a writer waits for the commit (up to the
+  `lock_timeout`) and no row changes or appears between the comparison and the
+  recorded version. Plain reads are not blocked.
+
+  ## Options
+
+  #{NimbleOptions.docs(@baseline_options)}
   """
   @spec baseline([{tuple(), keyword()}]) :: :ok
-  def baseline(steps) when is_list(steps) do
+  @spec baseline([{tuple(), keyword()}], keyword()) :: :ok
+  def baseline(steps, opts \\ []) when is_list(steps) do
+    opts = NimbleOptions.validate!(opts, @baseline_options)
     steps = Enum.map(steps, &resolve_step/1)
+    MigrationRunner.in_transaction!(Ecto.Migration.repo())
     source = MigrationRunner.source_name()
 
     Ecto.Migration.execute(
-      fn -> MigrationRunner.run_baseline(Ecto.Migration.repo(), steps, source) end,
+      fn -> MigrationRunner.run_baseline(Ecto.Migration.repo(), steps, source, opts) end,
       fn -> raise Ecto.MigrationError, "the Authzura metadata baseline cannot be rolled back" end
     )
   end

@@ -6,7 +6,7 @@ defmodule Authzura.Roles do
   """
 
   alias Authzura.Model.{Diagnostic, Permission, Snapshot}
-  alias Authzura.Native.Audit
+  alias Authzura.Native.{Audit, Policy, UserRoles}
   alias Authzura.Sources.Native
   alias Authzura.Sources.Native.{Derive, Loader}
   alias Authzura.Store
@@ -64,25 +64,13 @@ defmodule Authzura.Roles do
 
   defp postgres_error(_), do: {:error, :not_ready}
 
-  defp lock_scope(opts) do
-    case Keyword.fetch(opts, :tenant) do
-      :error -> {"", []}
-      {:ok, tenant} -> {"AND tenant_id=$2", [tenant]}
-    end
-  end
-
   defp create_role(cfg, snapshot, opts) do
     role = %{id: UUID.generate(), tenant_id: opts[:tenant], name: opts[:name], lock_version: 1}
 
     with {:ok, base_id} <- base(snapshot, opts[:base]),
          role = Map.put(role, :base_role_id, base_id),
          :ok <- validate(cfg, snapshot, role, opts[:permissions]) do
-      sql = """
-      INSERT INTO #{cfg.prefix}.roles (id,tenant_id,name,is_system,base_role_id)
-      VALUES ($1::text::uuid,$2,$3,false,$4::text::uuid)
-      """
-
-      Native.query!(cfg, sql, [role.id, role.tenant_id, role.name, base_id])
+      Policy.insert_role!(cfg, role, base_id)
       save(cfg, role, opts[:permissions], nil)
     end
   end
@@ -99,20 +87,9 @@ defmodule Authzura.Roles do
          :ok <- validate(cfg, snapshot, role, rows) do
       before = audit_state(cfg, role.id)
 
-      Native.query!(
-        cfg,
-        """
-        UPDATE #{cfg.prefix}.roles SET name=$2, lock_version=lock_version+1, updated_at=statement_timestamp()
-        WHERE id=$1::text::uuid AND NOT is_system
-        """,
-        [role.id, role.name]
-      )
+      Policy.update_role!(cfg, role)
 
-      if Keyword.has_key?(opts, :permissions) do
-        Native.query!(cfg, "DELETE FROM #{cfg.prefix}.permissions WHERE role_id=$1::text::uuid", [
-          role.id
-        ])
-      end
+      if Keyword.has_key?(opts, :permissions), do: Policy.delete_permissions!(cfg, role.id)
 
       save(cfg, role, Keyword.get(opts, :permissions, []), before)
     end
@@ -121,7 +98,7 @@ defmodule Authzura.Roles do
   defp stored(cfg, id), do: cfg |> Loader.permissions(id) |> Enum.map(&Map.delete(&1, :role_id))
 
   defp save(cfg, role, rows, before) do
-    Enum.each(rows, &Native.insert_permission!(cfg, role.id, &1))
+    Enum.each(rows, &Policy.insert_permission!(cfg, role.id, &1))
     kind = if before, do: "update_role", else: "create_role"
     event = Map.merge(event(role, kind), %{before: before, after: audit_state(cfg, role.id)})
     {:ok, Map.take(role, [:id, :lock_version]), event}
@@ -130,28 +107,14 @@ defmodule Authzura.Roles do
   defp event(role, kind),
     do: %{kind: kind, role_id: role.id, role_name: role.name, tenant_id: role.tenant_id}
 
-  defp audit_state(cfg, id) do
-    sql = """
-    SELECT (to_jsonb(r) || jsonb_build_object('permissions',
-      (SELECT jsonb_agg(p ORDER BY p.id) FROM #{cfg.prefix}.permissions p WHERE p.role_id=r.id)))::text
-    FROM #{cfg.prefix}.roles r WHERE r.id=$1::text::uuid
-    """
-
-    %{rows: [[state]]} = Native.query!(cfg, sql, [id])
-    {:json, state}
-  end
+  defp audit_state(cfg, id), do: {:json, Policy.role_state(cfg, id)}
 
   defp lock(cfg, opts) do
     id = opts[:id]
-    {scope, args} = lock_scope(opts)
 
-    sql = """
-    SELECT tenant_id, name, base_role_id::text, lock_version FROM #{cfg.prefix}.roles
-    WHERE id=$1::text::uuid AND NOT is_system #{scope} FOR UPDATE
-    """
-
-    with true <- Native.role_id?(id),
-         [[tenant, name, base, version]] <- Native.query!(cfg, sql, [id | args]).rows do
+    with true <- Policy.role_id?(id),
+         [[tenant, name, base, version]] <-
+           Policy.lock_tenant_role(cfg, id, Keyword.fetch(opts, :tenant)) do
       {:ok, %{id: id, tenant_id: tenant, name: name, base_role_id: base, lock_version: version}}
     else
       _ -> {:error, :forbidden}
@@ -166,21 +129,12 @@ defmodule Authzura.Roles do
          :ok <- check_version(role, Keyword.get(opts, :lock_version, role.lock_version)) do
       audit = Map.put(event(role, "delete_role"), :before, audit_state(cfg, role.id))
 
-      sql = """
-      SELECT subject_type,subject_id,to_jsonb(u) FROM #{cfg.prefix}.user_roles u
-      WHERE role_id=$1::text::uuid ORDER BY id FOR UPDATE
-      """
-
       assignments =
-        for [type, id, row] <- Native.query!(cfg, sql, [role.id]).rows do
+        for [type, id, row] <- UserRoles.lock_for_role(cfg, role.id) do
           Map.merge(event(role, "revoke"), %{subject_type: type, subject_id: id, before: row})
         end
 
-      Native.query!(
-        cfg,
-        "DELETE FROM #{cfg.prefix}.roles WHERE id=$1::text::uuid AND NOT is_system",
-        [role.id]
-      )
+      Policy.delete_role!(cfg, role.id)
 
       {:ok, %{id: role.id}, [audit | assignments]}
     end

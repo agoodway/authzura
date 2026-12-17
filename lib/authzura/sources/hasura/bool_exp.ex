@@ -435,6 +435,16 @@ defmodule Authzura.Sources.Hasura.BoolExp do
     end
   end
 
+  @doc false
+  # Whether `key` is `_exists` or its `$exists` spelling.
+  @spec exists_key?(term()) :: boolean()
+  def exists_key?(key), do: Map.get(@logic, key) == :exists
+
+  @doc false
+  # Whether `key` is a comparison operator, whose value is an operand.
+  @spec operator?(term()) :: boolean()
+  def operator?(key), do: is_map_key(@operators, key)
+
   defp operator(key) when is_map_key(@operators, key), do: {:ok, Map.fetch!(@operators, key)}
 
   defp operator(key) when key in @column_comparisons,

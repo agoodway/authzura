@@ -31,6 +31,14 @@ defmodule Authzura.Sources.Hasura.Normalize.Sections do
     {"graphql_schema_introspection", %{"disabled_for_roles" => []}}
   ]
 
+  # The sections `Normalize` copies unchanged, with their empty values
+  # (`emptyCustomTypes`, `Hasura/RQL/Types/CustomTypes.hs:108`).
+  @copied [
+    {"actions", %{}},
+    {"custom_types", %{"enums" => [], "input_objects" => [], "objects" => [], "scalars" => []}}
+  ]
+  @empty_values Map.new(@top_level ++ @copied)
+
   # Source lists kept only when non-empty, `Serialization.hs:125-127`.
   @source_lists ["native_queries", "stored_procedures", "logical_models"]
   # `Maybe` source fields stored whenever present, `Serialization.hs:129,134`.
@@ -94,6 +102,19 @@ defmodule Authzura.Sources.Hasura.Normalize.Sections do
   end
 
   defp each_named(_entries, _label, _check), do: :ok
+
+  @doc "The keys of a metadata document that Authzura reads or refuses unless empty."
+  @spec top_level_keys() :: [String.t()]
+  def top_level_keys,
+    do: ["version", "sources", "inherited_roles", "__skipped_actions" | Map.keys(@empty_values)]
+
+  @doc "The names of the top-level sections of `doc` that are not empty, sorted."
+  @spec present(map()) :: [String.t()]
+  def present(doc) do
+    for {key, value} <- Enum.sort(doc),
+        not empty?(value, Map.get(@empty_values, key, %{})),
+        do: key
+  end
 
   @doc "The path label of a source: its name, or its index."
   @spec source_label(term(), non_neg_integer()) :: String.t()

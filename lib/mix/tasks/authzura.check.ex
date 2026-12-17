@@ -23,6 +23,12 @@ defmodule Mix.Tasks.Authzura.Check do
   `warning` is a narrower loss, such as a relationship that cannot be
   preloaded or a write permission Authzura cannot parse.
 
+  A problem in an insert, update or delete permission (`validate_input`, an
+  operator Authzura does not read) denies that write as a `warning`, although
+  Hasura still honours the rule. Only `--strict` makes the task exit 1 for it,
+  so run it with `--strict` and read every line before you take metadata over
+  from Hasura (see the Metadata migrations guide).
+
   The task exits 1 when any permission or relationship is denied (a `deny`
   diagnostic), or when the load itself fails (only a bounded error kind is
   printed, never the raw reason), and 0 otherwise. `--strict`
@@ -58,7 +64,6 @@ defmodule Mix.Tasks.Authzura.Check do
   alias Authzura.MixTask
   alias Authzura.Model.{Diagnostic, Snapshot}
   alias Authzura.Sources.Hasura
-  alias Authzura.Sources.Hasura.MigrationRunner
   alias Authzura.Validator
 
   @switches [repo: :string, metadata_repo: :string, source: :string, strict: :boolean]
@@ -73,7 +78,7 @@ defmodule Mix.Tasks.Authzura.Check do
     {repo, metadata_repo} =
       MixTask.boot!(Keyword.get(opts, :repo), Keyword.get(opts, :metadata_repo), @usage)
 
-    source = Keyword.get_lazy(opts, :source, &MigrationRunner.source_name/0)
+    source = MixTask.source(opts)
 
     [repo: metadata_repo, data_repo: repo, source_name: source]
     |> Hasura.load()

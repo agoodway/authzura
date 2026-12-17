@@ -6,6 +6,7 @@ defmodule Authzura.Store.RoleCache do
   """
 
   alias Authzura.Model.{Diagnostic, RoleOverlay}
+  alias Authzura.Native.Policy
   alias Authzura.{Session, Store, Telemetry}
   alias Authzura.Sources.Native
   alias Authzura.Sources.Native.Derive
@@ -116,7 +117,7 @@ defmodule Authzura.Store.RoleCache do
 
   defp tenant(generation, %Session{tenant: tenant, role: id} = session, deadline)
        when is_binary(tenant) do
-    with true <- Native.role_id?(id),
+    with true <- Policy.role_id?(id),
          {:entry, %RoleOverlay{tenant: ^tenant, role_id: ^id, base_name: name} = role, stamp} <-
            fetch(generation, id, deadline),
          :ok <- fresh(generation.config, stamp),

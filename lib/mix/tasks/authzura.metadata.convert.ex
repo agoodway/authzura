@@ -4,7 +4,7 @@ if Code.ensure_loaded?(Igniter.Mix.Task) do
 
     @moduledoc """
     Converts a Hasura v2 metadata directory into one Ecto migration that
-    creates the same metadata with `Authzura.Migration.baseline/1`.
+    creates the same metadata with `Authzura.Migration.baseline/2`.
 
         mix authzura.metadata.convert --dir hasura/metadata --repo MyApp.Repo [--yes]
 
@@ -17,7 +17,10 @@ if Code.ensure_loaded?(Igniter.Mix.Task) do
       2. refuses a directory holding anything the migration helpers do not
          write: actions, custom types, inherited roles and every other
          unsupported section, each named in the refusal;
-      3. builds the baseline steps and replays them onto an empty document,
+      3. builds the baseline steps, refuses a `validate_input` header with a
+         literal `value`, a `validate_input` URL with userinfo or a query
+         string, and an inline `database_url` or password in them (the steps
+         are written to a file), and replays them onto an empty document,
          requiring the result to equal the normalized document;
       4. validates the document against the configured source
          (`config :authzura, metadata_source:`, default `"default"`) and
@@ -32,8 +35,14 @@ if Code.ensure_loaded?(Igniter.Mix.Task) do
     reading or validating the directory to stderr.
 
     After it writes the file, it lists the next steps: set
-    `config :authzura, metadata: :migrations`, run `mix ecto.migrate`, and
-    delete the YAML directory.
+    `config :authzura, metadata: :migrations`, read `create:` from
+    configuration (false in production, true only where new databases are
+    built), run `mix ecto.migrate`, and
+    delete the YAML directory. The task refuses once `metadata: :migrations` is
+    set, so run it first. For the order to follow on a production database, one
+    `create:` setting read from configuration that serves every environment, and
+    what to do for each refusal, see the Metadata migrations guide, "Moving
+    from a metadata directory".
 
     ## Options
 
@@ -45,7 +54,9 @@ if Code.ensure_loaded?(Igniter.Mix.Task) do
 
     alias Authzura.{DiagnosticFormat, MixTask}
     alias Authzura.Sources.Hasura.{Apply, MigrationFile, MigrationRunner, Project, Transition}
+    alias Authzura.Sources.Hasura.Normalize
     alias Authzura.Sources.Hasura.Normalize.Sections
+    alias Authzura.Sources.Hasura.Secrets
     alias Authzura.Sources.Hasura.Transition.Baseline, as: BaselineSteps
     alias Igniter.Libs.Ecto, as: IgniterEcto
     alias Igniter.Mix.Task.Info
@@ -92,6 +103,7 @@ if Code.ensure_loaded?(Igniter.Mix.Task) do
              prepare(candidate, repo, source, metadata),
            :ok <- supported(document),
            steps = BaselineSteps.steps(document),
+           :ok <- no_secrets(steps),
            :ok <- replayed(steps, document),
            :ok <- denied(diagnostics) do
         {:ok, steps}
@@ -151,10 +163,24 @@ if Code.ensure_loaded?(Igniter.Mix.Task) do
          "refused: #{Enum.join(sections, ", ")} are not supported by the converter#{where}. " <>
            "Remove them from the metadata directory before converting"}
 
+    # The steps are written to a file, so no value in them may be a secret.
+    defp no_secrets(steps) do
+      with {:error, %Normalize.Error{} = error} <- Secrets.steps(steps),
+           do: {:error, "refused: #{Exception.message(error)}. #{Secrets.way_out()}"}
+    end
+
     defp replayed(steps, document) do
       case Transition.replay(steps) do
-        {:ok, ^document} -> :ok
-        _other -> {:error, "refused: the baseline steps do not rebuild the normalized document"}
+        {:ok, ^document} ->
+          :ok
+
+        {:error, %Transition.Error{} = error} ->
+          {:error,
+           "refused: the baseline steps do not rebuild the normalized document: " <>
+             Exception.message(error)}
+
+        _other ->
+          {:error, "refused: the baseline steps do not rebuild the normalized document"}
       end
     end
 
@@ -169,8 +195,13 @@ if Code.ensure_loaded?(Igniter.Mix.Task) do
       """
       next steps:
         1. set `config :authzura, metadata: :migrations` in your config
-        2. run `mix ecto.migrate`
-        3. delete the YAML directory #{dir}\
+        2. in the migration, read `create:` from configuration, for example
+           `create: Application.get_env(:my_app, :create_metadata, false)`:
+           false in production, where the database already stores its metadata
+           and the baseline only confirms it, and true only where new
+           databases are built
+        3. run `mix ecto.migrate`
+        4. delete the YAML directory #{dir}\
       """
     end
   end

@@ -3,7 +3,15 @@ defmodule Authzura.AssignmentsTest do
 
   import ExUnit.CaptureLog
 
-  alias Authzura.{Assignments, HasuraFixture, NativeFixture, Session, TelemetryHelper}
+  alias Authzura.{
+    Assignments,
+    CommittedCase,
+    HasuraFixture,
+    NativeFixture,
+    Session,
+    TelemetryHelper
+  }
+
   alias Authzura.Sources.Native
   alias Authzura.Test.LogRepo
   alias Ecto.Multi
@@ -124,6 +132,19 @@ defmodule Authzura.AssignmentsTest do
     end
   end
 
+  test "revoke_subject never widens a given tenant to every tenant", ctx do
+    assign(ctx.role)
+    opts = [subject: @subject, actor: "owner"]
+
+    assert {:ok, %{count: 0}} = Assignments.revoke_subject(ctx.test, [tenant: nil] ++ opts)
+
+    assert_raise DBConnection.EncodeError, fn ->
+      Assignments.revoke_subject(ctx.test, [tenant: :all] ++ opts)
+    end
+
+    assert {:ok, _} = Assignments.session(ctx.test, @identity)
+  end
+
   test "audit rollback through Multi", ctx do
     multi = Assignments.grant(ctx.test, ctx.write ++ [multi: Multi.new()])
     assert [{{:authzura_assignment, _}, _}, {{:authzura_audit, _}, _}] = Multi.to_list(multi)
@@ -160,24 +181,12 @@ defmodule Authzura.AssignmentsTest do
           end)
 
         assert_receive :grant_started
-        assert Enum.any?(1..100, &blocked?/1)
+        assert CommittedCase.blocking?(Repo)
         grant
       end)
 
     assert {:error, :forbidden} = Task.await(grant)
     assert %{rows: []} = Repo.query!("SELECT id FROM authzura.user_roles")
-  end
-
-  defp blocked?(_) do
-    sql =
-      "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
-
-    if Repo.query!(sql).rows == [[true]] do
-      true
-    else
-      Process.sleep(10)
-      false
-    end
   end
 
   test "trusted system sessions read through both assignment modes", ctx do

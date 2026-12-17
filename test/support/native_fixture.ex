@@ -1,6 +1,7 @@
 defmodule Authzura.NativeFixture do
   @moduledoc "Creates native roles from stored permission maps in the test schema."
 
+  alias Authzura.Native.Policy
   alias Authzura.Session
   alias Authzura.Sources.Native
 
@@ -93,6 +94,6 @@ defmodule Authzura.NativeFixture do
         @all
       )
 
-    Native.insert_permission!(cfg, id, row)
+    Policy.insert_permission!(cfg, id, row)
   end
 end

@@ -39,8 +39,9 @@ defmodule Authzura.Sources.Hasura.Project do
 
   ## Options
 
-    * `:skip_actions` - ignore `actions.yaml` and `actions.graphql`. When
-      either defines actions, the result carries `"__skipped_actions" => true`.
+    * `:skip_actions` - ignore `actions.yaml` and `actions.graphql`. The
+      result carries `"__skipped_actions" => true`, so the stored actions
+      and custom types stay, whether the directory defines actions or not.
       Without it, a directory that defines actions returns
       `{:error, %Error{kind: :actions_present}}`. An actions file that exists
       but cannot be read or parsed is an error either way.
@@ -161,11 +162,11 @@ defmodule Authzura.Sources.Hasura.Project do
 
   defp check_actions(doc, dir, run, skip?) do
     case defined_actions(dir, run) do
+      {:ok, _defined} when skip? ->
+        {:ok, Map.put(doc, "__skipped_actions", true)}
+
       {:ok, nil} ->
         {:ok, doc}
-
-      {:ok, _file} when skip? ->
-        {:ok, Map.put(doc, "__skipped_actions", true)}
 
       {:ok, {file, sections}} ->
         {:error, %Error{kind: :actions_present, file: file, sections: sections}}

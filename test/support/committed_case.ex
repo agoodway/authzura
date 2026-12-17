@@ -39,4 +39,23 @@ defmodule Authzura.CommittedCase do
 
     :ok
   end
+
+  @doc """
+  Whether another session comes to wait, within a second, for a lock the
+  current transaction on `repo` holds.
+  """
+  @spec blocking?(module()) :: boolean()
+  def blocking?(repo), do: Enum.any?(1..100, fn _attempt -> blocks_now?(repo) end)
+
+  defp blocks_now?(repo) do
+    sql =
+      "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+
+    if repo.query!(sql).rows == [[true]] do
+      true
+    else
+      Process.sleep(10)
+      false
+    end
+  end
 end

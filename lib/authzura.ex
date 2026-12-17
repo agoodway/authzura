@@ -1,12 +1,15 @@
 defmodule Authzura do
   @moduledoc """
-  Enforces Hasura v2 and native PostgreSQL permissions on Ecto queries.
+  Database-first role-based access control for Ecto and PostgreSQL.
 
   Authzura applies row filters, columns, limits, root fields and relationship
-  permissions to reads. It also compiles write scopes. The default source
-  reads Hasura metadata. The [native source](native.html) stores policy,
-  tenant roles and assignments in PostgreSQL. Both deny by default. Expected denials are `{:error, reason}`, catalogued in
-  `Authzura.Error`; the `!` variants raise that exception.
+  permissions to reads. It also compiles write scopes. The
+  [native source](native.html) keeps roles, permissions, tenant roles and
+  assignments in PostgreSQL tables and is the default. The
+  [Hasura adapter](hasura.html) reads Hasura v2 metadata instead. Both deny by
+  default. Expected denials are
+  `{:error, reason}`, catalogued in `Authzura.Error`; the `!` variants raise
+  that exception.
 
   ## Choosing a function
 
@@ -34,12 +37,13 @@ defmodule Authzura do
         {Authzura, name: MyApp.Authz, repo: MyApp.Repo}
       ]
 
-  Build a session from the request's claims, then read:
+  Build a session for the user, from values your code verified, then read:
 
       {:ok, session} =
-        Authzura.Session.new(%{"x-hasura-user-id" => "42"},
-          allowed_roles: ["user"],
-          default_role: "user"
+        Authzura.Assignments.session(MyApp.Authz,
+          tenant: "org-1",
+          subject: {"user", "42"},
+          vars: %{"x-authzura-org-id" => "1"}
         )
 
       case Authzura.all(MyApp.Article, session, instance: MyApp.Authz) do

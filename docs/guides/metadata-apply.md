@@ -7,7 +7,10 @@ release, `Authzura.Sources.Hasura.Apply.run/2` does the same. At runtime
 Authzura only reads `hdb_catalog`; this is its one writer, and it is opt-in.
 
 To change metadata from Ecto migrations instead, with exact rollback, see
-[Metadata migrations](metadata-migrations.md). Once a host sets
+[Metadata migrations](metadata-migrations.md). To take over metadata that Hasura
+already stores, such as a production database, follow
+[Moving from a metadata directory](metadata-migrations.md#moving-from-a-metadata-directory):
+it uses this task with `--dry-run` only. Once a host sets
 `config :authzura, metadata: :migrations`, this task and
 `Authzura.Sources.Hasura.Apply.run/2` refuse before reading the directory
 (`refused: metadata is managed by migrations`), so migration-made metadata is
@@ -54,8 +57,10 @@ holding `hdb_catalog` and `:data_repo` the one holding the tables, as for
 `--repo` to `:data_repo`. Both may be the same repo.
 
 The task validates the directory against your database as
-`mix authzura.check` does. On a database without `hdb_catalog` it creates
-the catalog a Hasura engine boots on. A running Hasura engine reloads
+`mix authzura.check` does. On a database without `hdb_catalog`, or whose
+`hdb_catalog` schema holds none of the catalog's objects, it creates the
+catalog a Hasura engine boots on, and leaves any other object in the schema
+as it is. A running Hasura engine reloads
 through its schema notification, and a running Authzura instance picks the
 change up at its next poll, or at once with `Authzura.reload/1`.
 
@@ -72,6 +77,19 @@ It refuses, writing nothing:
   `--allow-unvalidated-sources`. Validation covers one source, while the
   write replaces every source, so the others would be stored unchecked. When
   allowed, each is printed as `unvalidated source <name>`.
+- when `hdb_catalog` has no `hdb_metadata` table but holds another of the
+  catalog's tables (a partial catalog), or an object of yours under a name the
+  catalog needs: one of its tables or indexes, or a `gen_hasura_uuid` function
+  with any arguments. Your function is never replaced. This also refuses a
+  database Hasura uses as a source but not for its metadata: Hasura keeps its
+  own `gen_hasura_uuid` in that database's `hdb_catalog` and uses it there, so
+  do not drop or rename it. Write the metadata to another database with
+  `--metadata-repo` (a metadata migration has no such option).
+- when the stored row does not read back as stored: a key repeated in one
+  object, a `\u0000` character, or a number with more digits than a float
+  holds. The refusal names the place; repair the row by hand (see
+  [Repairing a stored row by hand](metadata-migrations.md#repairing-a-stored-row-by-hand)),
+  because a write would change it
 
 `--allow-denied` writes rules Authzura refuses to enforce; a Hasura engine
 reading the same row still enforces them. The run then reports
@@ -120,10 +138,16 @@ status.
 ## Dry run
 
 A dry run compares the directory with the stored row. It takes no lock,
-creates no catalog and writes nothing, so it needs only `SELECT` on
-`hdb_catalog.hdb_metadata`, or nothing when there is no `hdb_catalog` yet.
+creates no catalog and writes nothing, so it needs only `USAGE` on the
+`hdb_catalog` schema and `SELECT` on its `hdb_metadata` and `hdb_version`: only
+`USAGE` when the schema exists without the catalog, and nothing when there is no
+`hdb_catalog` yet.
 It prints the same change lines, then `dry run: N tables changed` (or
 `unchanged at resource_version N`) with the version a write would store.
+
+It applies the same refusals as a run that writes: a denied rule, and a warning
+with `--strict`, end it with `refused:` after the change lines. Since a dry run
+writes nothing, add `--allow-denied` to read the changes past a denial.
 
 ## Supported Hasura engine versions
 
@@ -132,7 +156,8 @@ v2.51 use, and refuses a catalog whose `hdb_version` holds another version
 or changes while it writes. Support for a new catalog version ships as a
 minor release. A stand-in catalog with `hdb_metadata` but no `hdb_version`
 (as some test setups build) is written to, but a real engine cannot boot on
-it; starting from a database with no `hdb_catalog` creates the full catalog.
+it; starting from a database with no `hdb_catalog`, or with none of the
+catalog's objects in it, creates the full catalog.
 
 The write waits at most 5 seconds for another writer's lock on the row, and
 refuses with `failed: the metadata row is locked by another writer; run

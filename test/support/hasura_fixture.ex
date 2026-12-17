@@ -20,7 +20,7 @@ defmodule Authzura.HasuraFixture do
   validates it but never touches the database.
   """
 
-  import ExUnit.Callbacks, only: [start_supervised!: 1]
+  import ExUnit.Callbacks, only: [on_exit: 1, start_supervised!: 1]
 
   alias Authzura.Adapters.Postgres
   alias Authzura.Model.Snapshot
@@ -113,14 +113,21 @@ defmodule Authzura.HasuraFixture do
     :ok
   end
 
+  @doc "Replaces `hdb_catalog` with a schema that holds nothing."
+  @spec empty_catalog!(module()) :: :ok
+  def empty_catalog!(repo) do
+    drop_catalog!(repo)
+    repo.query!("CREATE SCHEMA hdb_catalog")
+    :ok
+  end
+
   @doc """
   Replaces `hdb_catalog` with the stand-in the test migration builds: only an
   empty `hdb_metadata` table.
   """
   @spec reset_catalog!(module()) :: :ok
   def reset_catalog!(repo) do
-    drop_catalog!(repo)
-    repo.query!("CREATE SCHEMA hdb_catalog")
+    empty_catalog!(repo)
 
     repo.query!("""
     CREATE TABLE hdb_catalog.hdb_metadata (
@@ -132,6 +139,41 @@ defmodule Authzura.HasuraFixture do
 
     :ok
   end
+
+  @doc "`reset_catalog!/1` now and again when the test exits."
+  @spec isolate_catalog!(module()) :: :ok
+  def isolate_catalog!(repo) do
+    on_exit(fn -> reset_catalog!(repo) end)
+    reset_catalog!(repo)
+  end
+
+  @doc """
+  What `hdb_catalog` holds, as sorted `[kind, name, body]` rows: its
+  relations, types and functions (the only kind with a body), except the
+  indexes and types PostgreSQL makes for a constraint or a table.
+  """
+  @spec catalog_objects!(module()) :: [[String.t() | nil]]
+  def catalog_objects!(repo) do
+    rows!(repo, """
+    SELECT 'relation', c.relname::text, NULL FROM pg_class c
+    WHERE c.relnamespace = to_regnamespace('hdb_catalog')
+      AND NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conindid = c.oid AND contype <> 'f')
+    UNION ALL
+    SELECT 'type', t.typname::text, NULL FROM pg_type t
+    WHERE t.typnamespace = to_regnamespace('hdb_catalog') AND t.typrelid = 0 AND t.typelem = 0
+    UNION ALL
+    SELECT 'function', p.proname::text, p.prosrc FROM pg_proc p
+    WHERE p.pronamespace = to_regnamespace('hdb_catalog')
+    ORDER BY 1, 2
+    """)
+  end
+
+  @doc "A statement creating a host's own `hdb_catalog.gen_hasura_uuid` with `arguments`."
+  @spec host_function(String.t()) :: String.t()
+  def host_function(arguments \\ ""),
+    do:
+      "CREATE FUNCTION hdb_catalog.gen_hasura_uuid(#{arguments}) RETURNS uuid " <>
+        "LANGUAGE sql AS 'SELECT NULL::uuid'"
 
   @doc "Runs `sql` with `params` and returns the result rows."
   @spec rows!(module(), String.t(), list()) :: [list()]
@@ -147,6 +189,15 @@ defmodule Authzura.HasuraFixture do
       rows!(repo, "SELECT metadata::jsonb, resource_version FROM hdb_catalog.hdb_metadata")
 
     {document, version}
+  end
+
+  @doc "Writes `content` to `path` under `dir`, creating its folders, and returns the whole path."
+  @spec put_file!(Path.t(), Path.t(), iodata()) :: Path.t()
+  def put_file!(dir, path, content) do
+    path = Path.join(dir, path)
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, content)
+    path
   end
 
   @doc """

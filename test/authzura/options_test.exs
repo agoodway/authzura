@@ -90,16 +90,16 @@ defmodule Authzura.OptionsTest do
 
   describe "native source options" do
     test "assignment mode follows the source and tenant loading is bounded" do
-      assert %{assignments: :claims, source: {Hasura, []}} = Options.instance!(repo: Repo)
+      assert %{assignments: :claims} = Options.instance!(repo: Repo, source: {Hasura, []})
 
       assert %{
+               source: {Native, []},
                assignments: :table,
                tenant_session_variables: [],
                max_tenant_roles: 10_000,
                max_role_loads: 8,
                role_load_timeout: 5_000
-             } =
-               Options.instance!(repo: Repo, source: {Native, []})
+             } = Options.instance!(repo: Repo)
 
       assert %{
                assignments: :claims,
@@ -114,7 +114,7 @@ defmodule Authzura.OptionsTest do
     end
 
     test "infinite staleness is allowed only with test hooks for native" do
-      opts = [repo: Repo, source: {Native, []}, max_staleness: :infinity]
+      opts = [repo: Repo, max_staleness: :infinity]
 
       assert_raise NimbleOptions.ValidationError, ~r/max_staleness/, fn ->
         Options.instance!(opts, false)
@@ -122,8 +122,8 @@ defmodule Authzura.OptionsTest do
 
       assert Options.instance!(opts, true).max_staleness == :infinity
 
-      assert Options.instance!([repo: Repo, max_staleness: :infinity], false).max_staleness ==
-               :infinity
+      hasura = [source: {Hasura, []}] ++ opts
+      assert Options.instance!(hasura, false).max_staleness == :infinity
     end
 
     test "tenant load options require positive integers" do

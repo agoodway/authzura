@@ -40,17 +40,47 @@ defmodule Authzura.Sources.Hasura.Transition.Generate do
     stored = Baseline.steps(document)
     addresses = Enum.uniq(addresses)
 
-    if Keyword.get(opts, :drop, false),
-      do: drops(stored, addresses, Keyword.get(opts, :targets, %{})),
-      else: copies(document, addresses, stored)
+    with :ok <- sole_objects(stored, addresses) do
+      if Keyword.get(opts, :drop, false),
+        do: drops(stored, addresses, Keyword.get(opts, :targets, %{})),
+        else: copies(document, addresses, stored)
+    end
   end
 
+  # An object stored more than once has no one value to copy or drop, and
+  # the engine applies the last of them.
+  defp sole_objects(stored, addresses) do
+    repeated =
+      for {address, count} <- Enum.frequencies(Enum.map(stored, &elem(&1, 0))),
+          count > 1,
+          do: address
+
+    addresses
+    |> Enum.flat_map(&[&1 | parents(&1)])
+    |> Enum.find(&(&1 in repeated))
+    |> case do
+      nil -> :ok
+      address -> {:error, "#{Transition.label(address)} is stored more than once"}
+    end
+  end
+
+  defp parents({:permission, source, table, _op, _role}), do: [{:table, source, table}]
+  defp parents({:relationship, source, table, _kind, _name}), do: [{:table, source, table}]
+
+  defp parents({:function_permission, source, function, _role}),
+    do: [{:function, source, function}]
+
+  defp parents({:table, source, _table}), do: [{:source, source}]
+  defp parents({:function, source, _function}), do: [{:source, source}]
+  defp parents(_address), do: []
+
   defp copies(document, addresses, stored) do
-    steps =
-      for address <- addresses do
+    {steps, _added} =
+      Enum.map_reduce(addresses, %{}, fn address, added ->
         value = Transition.get(document, address)
-        {address, [from: value, to: value] ++ position(stored, address, value)}
-      end
+        {position, added} = position(stored, address, value, added)
+        {{address, [from: value, to: value] ++ position}, added}
+      end)
 
     case Enum.find(steps, &missing_source?/1) do
       {address, _opts} -> {:error, "#{Transition.label(address)} is not in the metadata"}
@@ -58,17 +88,31 @@ defmodule Authzura.Sources.Hasura.Transition.Generate do
     end
   end
 
-  # A function permission copy carries the index it is stored at.
-  defp position(_stored, _address, :absent), do: []
+  # A function permission copy carries the index it is stored at; a new one
+  # the index it is inserted at, after the function's stored permissions and
+  # the new ones of the same command, so that the step also runs down.
+  defp position(stored, {:function_permission, source, function, _role}, :absent, added) do
+    key = {source, function}
+    index = length(stored_permissions(stored, key)) + Map.get(added, key, 0)
+    {[at: index], Map.update(added, key, 1, &(&1 + 1))}
+  end
 
-  defp position(stored, {:function_permission, _source, _function, _role} = address, _value) do
+  defp position(
+         stored,
+         {:function_permission, _source, _function, _role} = address,
+         _value,
+         added
+       ) do
     case List.keyfind(stored, address, 0) do
-      {_address, opts} -> [at: opts[:at]]
-      nil -> []
+      {_address, opts} -> {[at: opts[:at]], added}
+      nil -> {[], added}
     end
   end
 
-  defp position(_stored, _address, _value), do: []
+  defp position(_stored, _address, _value, added), do: {[], added}
+
+  defp stored_permissions(stored, {source, function}),
+    do: Enum.filter(stored, &match?({{:function_permission, ^source, ^function, _}, _}, &1))
 
   # Only a source that exists can be addressed: nothing creates one.
   defp missing_source?({{:source, _name}, from: :absent, to: :absent}), do: true

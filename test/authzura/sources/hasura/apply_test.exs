@@ -174,6 +174,46 @@ defmodule Authzura.Sources.Hasura.ApplyTest do
       assert List.last(lines()) == "refused: 1 denied"
     end
 
+    test "an unknown key in a permission refuses and writes nothing", %{dir: dir} do
+      HasuraFixture.put_metadata!(Repo, HasuraFixture.metadata([]), 7)
+
+      table = %{
+        table: @articles,
+        select_permissions: [
+          %{role: "user", permission: %{columns: ["id"], filter: %{}, chekc: %{"id" => 1}}}
+        ]
+      }
+
+      project!(dir, [table])
+
+      assert %Result{status: :refused, error: %Normalize.Error{kind: :invalid, path: path}} =
+               apply!(dir)
+
+      assert path == [
+               "sources",
+               "default",
+               "tables",
+               "public.articles",
+               "select_permissions",
+               "user",
+               "permission"
+             ]
+
+      assert List.last(lines()) =~ "unexpected keys in a permission"
+      assert {%{"sources" => [%{"tables" => []}]}, 7} = HasuraFixture.stored!(Repo)
+    end
+
+    test "an object name with an unknown key refuses and writes nothing", %{dir: dir} do
+      HasuraFixture.put_metadata!(Repo, HasuraFixture.metadata([]), 7)
+
+      project!(dir, [%{table: %{name: "users", shcema: "audit"}}])
+
+      assert %Result{status: :refused, error: %Normalize.Error{kind: :invalid}} = apply!(dir)
+      assert List.last(lines()) =~ "unexpected keys in an object name"
+      refute Enum.any?(lines(), &(&1 =~ "shcema"))
+      assert {%{"sources" => [%{"tables" => []}]}, 7} = HasuraFixture.stored!(Repo)
+    end
+
     test "allow_denied writes and reports the denies", %{dir: dir} do
       project!(dir, [denied_users()])
 
@@ -370,6 +410,25 @@ defmodule Authzura.Sources.Hasura.ApplyTest do
 
       refute is_map_key(kept, "__skipped_actions")
       assert "actions and custom_types kept from the stored metadata" in lines()
+    end
+
+    test "skipped actions stay when the directory has no actions files", %{dir: dir} do
+      project!(dir, tables())
+      apply!(dir)
+      {document, _version} = HasuraFixture.stored!(Repo)
+      actions = [%{"name" => "act", "definition" => %{"kind" => "synchronous"}}]
+      custom_types = %{"scalars" => [%{"name" => "Thing"}]}
+
+      HasuraFixture.put_metadata!(
+        Repo,
+        Map.merge(document, %{"actions" => actions, "custom_types" => custom_types}),
+        2
+      )
+
+      assert %Result{status: :unchanged} = apply!(dir, skip_actions: true)
+
+      assert {%{"actions" => ^actions, "custom_types" => ^custom_types}, 2} =
+               HasuraFixture.stored!(Repo)
     end
 
     test "skipped actions are announced even with none stored", %{dir: dir} do
@@ -643,8 +702,11 @@ defmodule Authzura.Sources.Hasura.ApplyTest do
       assert Authzura.DiagnosticFormat in modules
 
       for module <- modules do
+        # Not `:code.which/1`: it has no file for a module compiled for coverage.
+        beam = Application.app_dir(:authzura, "ebin/#{module}.beam")
+
         {:ok, {^module, [imports: imports]}} =
-          module |> :code.which() |> :beam_lib.chunks([:imports])
+          beam |> String.to_charlist() |> :beam_lib.chunks([:imports])
 
         mix =
           for {imported, _f, _a} <- imports,

@@ -75,6 +75,7 @@ if Code.ensure_loaded?(Igniter.Mix.Task) do
       MigrationFile,
       MigrationGenerator,
       MigrationRunner,
+      Secrets,
       Transition
     }
 
@@ -185,10 +186,18 @@ if Code.ensure_loaded?(Igniter.Mix.Task) do
       with :ok <- one_source(addresses, source),
            {:ok, document} <- live(repo) do
         case MigrationGenerator.steps(repo, document, addresses, drop?, source) do
-          {:ok, steps, broken} -> {:ok, steps, broken}
+          {:ok, steps, broken} -> rendered(steps, broken)
           {:error, :refused, message} -> {:error, "refused: " <> message}
           {:error, _kind, message} -> {:error, "failed: " <> message}
         end
+      end
+    end
+
+    # The steps are written to a file and shown, so no value in them may be a secret.
+    defp rendered(steps, broken) do
+      case Secrets.steps(steps) do
+        :ok -> {:ok, steps, broken}
+        {:error, error} -> {:error, "refused: #{Exception.message(error)}. #{Secrets.way_out()}"}
       end
     end
 
@@ -221,7 +230,9 @@ if Code.ensure_loaded?(Igniter.Mix.Task) do
 
     # Steps with both sides absent have no stored object to copy.
     defp comment(steps),
-      do: steps |> Enum.any?(&match?({_address, [from: :absent, to: :absent]}, &1)) |> fill_in()
+      do: steps |> Enum.any?(&both_absent?/1) |> fill_in()
+
+    defp both_absent?({_address, opts}), do: opts[:from] == :absent and opts[:to] == :absent
 
     defp fill_in(true),
       do:

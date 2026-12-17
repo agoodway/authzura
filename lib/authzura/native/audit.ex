@@ -4,6 +4,7 @@ defmodule Authzura.Native.Audit do
   Use a deploy repo for retention. The writer only needs INSERT on audit events.
   """
 
+  alias Authzura.Native.Policy
   alias Authzura.Source
   alias Authzura.Sources.Native
   alias DBConnection.{ConnectionError, EncodeError}
@@ -49,7 +50,7 @@ defmodule Authzura.Native.Audit do
       deploy = %{cfg | repo: Keyword.fetch!(opts, :repo)}
       %DateTime{} = before = Keyword.fetch!(opts, :before)
       sql = "DELETE FROM #{cfg.prefix}.audit_events WHERE occurred_at < $1"
-      {:ok, Native.query!(deploy, sql, [before]).num_rows}
+      {:ok, Policy.query!(deploy, sql, [before]).num_rows}
     end
   rescue
     _ in [PostgresError, ConnectionError, EncodeError] -> {:error, :audit_failed}
@@ -114,7 +115,7 @@ defmodule Authzura.Native.Audit do
   defp json(value), do: Jason.encode!(value)
 
   defp append(%{prefix: prefix} = cfg, event) do
-    Native.query!(
+    Policy.query!(
       cfg,
       """
       INSERT INTO #{prefix}.audit_events

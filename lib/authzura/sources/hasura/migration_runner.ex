@@ -4,7 +4,8 @@ defmodule Authzura.Sources.Hasura.MigrationRunner do
   # metadata row inside the running migration's transaction:
   #
   #   1. refuse outside a transaction (`@disable_ddl_transaction`);
-  #   2. read the catalog state (`Catalog.baseline/1`);
+  #   2. read the catalog state (`Catalog.baseline/2`) and refuse a stored
+  #      document whose shape the steps cannot read;
   #   3. compare each step's checked side (`from` on up, `to` on down) with the
   #      stored value at its address, both normalized;
   #   4. apply the steps (`Transition.apply_steps/3`);
@@ -16,9 +17,12 @@ defmodule Authzura.Sources.Hasura.MigrationRunner do
   #      and refuse on any `deny`;
   #   8. write with `Catalog.write/4`, keeping the migration's `lock_timeout`.
   #
-  # `run_baseline/3` is the baseline's path: the steps replay literally (no
+  # `run_baseline/4` is the baseline's path: the steps replay literally (no
   # normalizing of the result), and the stored row is compared with the result
-  # instead of being edited.
+  # instead of being edited. It reads under an `EXCLUSIVE` lock on `hdb_metadata`
+  # (`Catalog.baseline/2` with `lock: true`), held to the end of the
+  # transaction, so the document and the row set cannot change before the
+  # migration's version is recorded.
   #
   # `source` is the one source steps address and validation covers; the
   # caller resolves it (`source_name/0`). Validation warnings and the
@@ -37,6 +41,7 @@ defmodule Authzura.Sources.Hasura.MigrationRunner do
   alias Authzura.Sources.Hasura.{Apply, Catalog, Normalize, Transition}
   alias Authzura.Sources.Hasura.Apply.Summary
   alias Authzura.Sources.Hasura.Catalog.Baseline
+  alias Authzura.Sources.Hasura.Normalize.Parse
   alias Authzura.Sources.Hasura.Transition.Baseline, as: BaselineSteps
   alias Authzura.Util
 
@@ -80,46 +85,103 @@ defmodule Authzura.Sources.Hasura.MigrationRunner do
   end
 
   @doc """
-  Lands the baseline `steps` (creation steps replayed from an empty document,
-  never normalized again) against `repo`'s stored metadata, validating
-  `source`:
-
-    * a stored row equal to the result writes nothing and logs so;
-    * no row, or no `hdb_catalog`, validates the result and writes it, which
-      bootstraps the catalog;
-    * a row with no tables, functions or other sections, whose every source
-      is the baseline's source of the same name or the `default` source
-      Hasura seeds on an empty database, is written over the same way;
-    * any other stored document is refused, naming the first differing
-      address.
+  Raises when `repo` is not inside a transaction. The migration helpers call
+  it as they queue a step, so a migration that runs without one refuses
+  before any earlier command of the migration runs.
   """
-  @spec run_baseline(module(), [Transition.step()], String.t()) :: :ok
-  def run_baseline(repo, steps, source) when is_list(steps) and is_binary(source) do
-    case land_baseline(repo, steps, source) do
+  @spec in_transaction!(module()) :: :ok
+  def in_transaction!(repo) do
+    case in_transaction(repo.in_transaction?()) do
       :ok -> :ok
       {:error, %Error{} = error} -> raise error
     end
   end
 
-  defp land_baseline(repo, steps, source) do
-    with :ok <- in_transaction(repo.in_transaction?()),
-         {:ok, %Baseline{document: stored} = baseline} <- baseline(repo),
-         {:ok, result} <- steps |> Transition.replay() |> transitioned() do
-      settle_baseline(stored, result, {repo, baseline, steps, source})
+  @doc """
+  Lands the baseline `steps` (creation steps replayed from an empty document,
+  never normalized again) against `repo`'s stored metadata, validating
+  `source`:
+
+    * a stored row equal to the result writes nothing and logs so. It is
+      validated: an unknown `source` refuses, and denials are logged as
+      warnings, because the rules are already in force;
+    * no row, no `hdb_catalog`, or an `hdb_catalog` schema that holds none of
+      the catalog's objects, validates the result and writes it, which
+      bootstraps the catalog if needed;
+    * a row with no tables, functions or other sections, whose every source
+      is the baseline's source of the same name or the `default` source
+      Hasura seeds on an empty database, is written over the same way;
+    * any other stored document is refused, naming the first differing
+      address.
+
+  With `create: false` in `opts` only the first of these lands, and nothing
+  reaches `Catalog.write/4`: no stored document is refused as
+  `:missing_parent`, and any that differs as `:mismatch`.
+  """
+  @spec run_baseline(module(), [Transition.step()], String.t(), keyword()) :: :ok
+  def run_baseline(repo, steps, source, opts) when is_list(steps) and is_binary(source) do
+    case land_baseline(repo, steps, source, Keyword.fetch!(opts, :create)) do
+      :ok -> :ok
+      {:error, %Error{} = error} -> raise error
     end
   end
 
-  defp settle_baseline(stored, result, _context) when stored == result do
-    Logger.info("metadata already matches the baseline")
+  defp land_baseline(repo, steps, source, create?) do
+    with :ok <- in_transaction(repo.in_transaction?()),
+         :ok <- known_keys(steps),
+         {:ok, %Baseline{document: stored} = baseline} <- baseline(repo, lock: true),
+         :ok <- distinct_sources(stored),
+         {:ok, result} <- steps |> Transition.replay() |> transitioned() do
+      settle_baseline(stored, result, create?, {repo, baseline, steps, source})
+    end
   end
 
-  defp settle_baseline(nil, result, {repo, baseline, steps, source}),
+  defp distinct_sources(stored) do
+    with {:error, %Normalize.Error{} = error} <- BaselineSteps.check_sources(stored),
+         do:
+           refuse(
+             :mismatch,
+             "the stored metadata is not well formed: " <> Exception.message(error)
+           )
+  end
+
+  defp settle_baseline(stored, result, _create?, {repo, _baseline, _steps, source})
+       when stored == result do
+    with {:ok, snapshot} <- validated(repo, result, stored, source) do
+      if report_in_force(snapshot, result, source) == :ok,
+        do: report_as_written(repo, result, source)
+
+      Logger.info("metadata already matches the baseline")
+    end
+  end
+
+  defp settle_baseline(nil, _result, false, _context),
+    do:
+      refuse(
+        :missing_parent,
+        "the database stores no metadata; with create: false a baseline only confirms stored metadata"
+      )
+
+  defp settle_baseline(stored, result, false, _context),
+    do:
+      refuse_baseline(
+        stored,
+        result,
+        "with create: false a baseline applies only to metadata equal to it"
+      )
+
+  defp settle_baseline(nil, result, true, {repo, baseline, steps, source}),
     do: create_baseline(repo, result, baseline, steps, source)
 
-  defp settle_baseline(stored, result, {repo, baseline, steps, source}) do
+  defp settle_baseline(stored, result, true, {repo, baseline, steps, source}) do
     if fresh?(stored, result),
       do: create_baseline(repo, result, baseline, steps, source),
-      else: refuse_baseline(stored, result)
+      else:
+        refuse_baseline(
+          stored,
+          result,
+          "a baseline applies only to a database with no metadata or metadata equal to it"
+        )
   end
 
   # A stored row the baseline writes over as if there were none: as stored,
@@ -171,16 +233,25 @@ defmodule Authzura.Sources.Hasura.MigrationRunner do
     end
   end
 
-  defp refuse_baseline(stored, result) do
+  defp refuse_baseline(stored, result, rule) do
     refuse(
       :mismatch,
-      "the stored metadata differs from the baseline at #{first_difference(stored, result)}; " <>
-        "a baseline applies only to a database with no metadata or metadata equal to it"
+      "the stored metadata #{difference(stored, result)}; #{rule}"
     )
   end
 
-  # The first address, in baseline order, whose value differs; then a stored
-  # object the baseline lacks; then a top-level section outside the addresses.
+  # A document too malformed to hold addresses is described without any.
+  defp difference(stored, result) do
+    case Parse.run(fn -> first_difference(stored, result) end) do
+      {:ok, place} -> "differs from the baseline at #{place}"
+      {:error, %Normalize.Error{}} -> "is not well formed, so it differs from the baseline"
+    end
+  end
+
+  # The first address stored more than once; then the first address, in
+  # baseline order, whose value differs; then a stored object the baseline
+  # lacks; then the first source or table entry whose form or position
+  # differs; then a top-level section outside the addresses.
   defp first_difference(stored, result) do
     stored_values = values(stored)
     result_values = values(result)
@@ -188,14 +259,66 @@ defmodule Authzura.Sources.Hasura.MigrationRunner do
     result_map = Map.new(result_values)
 
     differing =
-      Enum.find(result_values, fn {address, value} -> stored_map[address] != value end) ||
-        Enum.find(stored_values, fn {address, _value} -> not is_map_key(result_map, address) end)
+      repeated(Enum.map(stored_values, &elem(&1, 0))) ||
+        Enum.find_value(result_values, fn {address, value} ->
+          if stored_map[address] != value, do: address
+        end) ||
+        Enum.find_value(stored_values, fn {address, _value} ->
+          if not is_map_key(result_map, address), do: address
+        end)
 
     case differing do
-      {address, _value} -> Transition.label(address)
-      nil -> section_difference(stored, result)
+      nil -> entry_difference(stored, result)
+      address -> Transition.label(address)
     end
   end
+
+  defp repeated(addresses) do
+    Enum.reduce_while(addresses, MapSet.new(), fn address, seen ->
+      if MapSet.member?(seen, address),
+        do: {:halt, address},
+        else: {:cont, MapSet.put(seen, address)}
+    end)
+    |> case do
+      %MapSet{} -> nil
+      address -> address
+    end
+  end
+
+  # The first source, then the first table of a source, whose entry is not
+  # the baseline's at its position: the same address held in another form or
+  # at another place.
+  defp entry_difference(stored, result) do
+    Enum.find_value(entry_pairs(stored, result), &entry_place/1) ||
+      section_difference(stored, result)
+  end
+
+  defp entry_pairs(%{"sources" => stored}, %{"sources" => result})
+       when is_list(stored) and is_list(result),
+       do: Enum.zip(stored, result)
+
+  defp entry_pairs(_stored, _result), do: []
+
+  defp entry_place({%{} = stored, %{"name" => name} = result}) do
+    if Map.delete(stored, "tables") == Map.delete(result, "tables"),
+      do: table_place(name, Map.get(stored, "tables"), Map.get(result, "tables")),
+      else: Transition.label({:source, name})
+  end
+
+  defp entry_place(_pair), do: nil
+
+  defp table_place(name, [_ | _] = stored, [_ | _] = result) do
+    Enum.find_value(Enum.zip(stored, result), fn {entry, expected} ->
+      with true <- entry != expected,
+           {:ok, ref} <- Parse.identity(expected["table"]) do
+        Transition.label({:table, name, ref})
+      else
+        _same_or_unnamed -> nil
+      end
+    end)
+  end
+
+  defp table_place(_name, _stored, _result), do: nil
 
   defp values(document) do
     for {address, opts} <- BaselineSteps.steps(document),
@@ -205,7 +328,7 @@ defmodule Authzura.Sources.Hasura.MigrationRunner do
   defp section_difference(stored, result) do
     case Summary.changed(result, stored) do
       %{sections: [section | _rest]} -> "its #{section} section"
-      %{sections: []} -> "the order of its objects"
+      %{sections: []} -> "the order or form of its objects"
     end
   end
 
@@ -215,8 +338,10 @@ defmodule Authzura.Sources.Hasura.MigrationRunner do
     with :ok <- in_transaction(repo.in_transaction?()),
          {:ok, %Baseline{document: stored} = baseline} <- baseline(repo),
          :ok <- addressed_sources(steps, source),
+         :ok <- well_formed(stored),
          {:ok, result} <- transition(stored, steps, direction),
          {:ok, result} <- settle(result, stored, steps, direction),
+         :ok <- known_keys(steps),
          :ok <- single_source(result, source),
          :ok <- validate(repo, result, stored, source) do
       write(repo, result, baseline)
@@ -232,8 +357,8 @@ defmodule Authzura.Sources.Hasura.MigrationRunner do
         "metadata steps run inside the migration's transaction; remove @disable_ddl_transaction"
       )
 
-  defp baseline(repo) do
-    case Catalog.baseline(repo) do
+  defp baseline(repo, opts \\ []) do
+    case Catalog.baseline(repo, opts) do
       {:ok, %Baseline{} = baseline} -> {:ok, baseline}
       {:error, %Catalog.Error{} = error} -> refuse(:catalog, Exception.message(error))
     end
@@ -257,6 +382,16 @@ defmodule Authzura.Sources.Hasura.MigrationRunner do
        do: elem(address, 1) != source
 
   defp other_source?(_step, _source), do: false
+
+  defp known_keys(steps) do
+    with {:error, %Normalize.Error{} = error} <- Transition.known_keys(steps),
+         do: refuse(:invalid_value, Exception.message(error))
+  end
+
+  defp well_formed(stored) do
+    with {:error, %Normalize.Error{} = error} <- BaselineSteps.check_shape(stored),
+         do: refuse(:invalid_value, Exception.message(error))
+  end
 
   # Steps 3 and 4, one step at a time so each checked side is compared with
   # the document the earlier steps left.
@@ -355,18 +490,96 @@ defmodule Authzura.Sources.Hasura.MigrationRunner do
     end
   end
 
-  # Step 7, on a separately normalized copy; the result itself is written.
+  # Step 7, on a separately normalized copy, and then on the result itself,
+  # which is what is written: a name the copy reads as `public` may be one the
+  # runtime reader cannot read.
   defp validate(repo, result, stored, source) do
-    with {:ok, copy} <- normalize(result, stored) do
-      opts = [data_repo: repo, transaction: :current, source_name: source]
+    with {:ok, snapshot} <- validated(repo, result, stored, source),
+         :ok <- gate(snapshot),
+         do: readable(repo, result, source)
+  end
 
-      case Apply.validate_document(copy, opts) do
-        {:ok, %Snapshot{} = snapshot} -> gate(snapshot)
+  defp readable(repo, result, source) do
+    case Apply.validate_document(result, validation_opts(repo, source)) do
+      {:ok, %Snapshot{diagnostics: diagnostics}} ->
+        case DiagnosticFormat.denied(diagnostics) do
+          :ok -> :ok
+          {:denied, line} -> refuse(:denied, unreadable(line, diagnostics))
+        end
+
+      {:error, :source_not_found, message} ->
+        refuse(:source_not_found, message)
+
+      {:error, _kind, message} ->
+        refuse(:validation, "could not validate the metadata as written: " <> message)
+    end
+  end
+
+  defp unreadable(line, diagnostics) do
+    "the metadata as written, not as normalized, is denied: #{line}\n" <>
+      Enum.map_join(diagnostics, "\n", &DiagnosticFormat.line/1)
+  end
+
+  defp validation_opts(repo, source),
+    do: [data_repo: repo, transaction: :current, source_name: source]
+
+  defp validated(repo, result, stored, source) do
+    with {:ok, copy} <- normalize(result, stored) do
+      case Apply.validate_document(copy, validation_opts(repo, source)) do
+        {:ok, %Snapshot{} = snapshot} -> {:ok, snapshot}
         {:error, :source_not_found, message} -> refuse(:source_not_found, message)
         {:error, _kind, message} -> refuse(:validation, "could not validate: " <> message)
       end
     end
   end
+
+  # Metadata that already equals the baseline is in force whatever validation
+  # finds, so its diagnostics are warnings that name the place; they refuse
+  # nothing here, but a later migration refuses on them. Returns `:denied`
+  # when a rule is denied, and `:ok` otherwise.
+  defp report_in_force(%Snapshot{diagnostics: diagnostics} = snapshot, document, source) do
+    if diagnostics != [], do: DiagnosticFormat.report(snapshot, &Logger.warning(&1))
+
+    denied = DiagnosticFormat.denied(diagnostics)
+    if denied != :ok, do: warn_refused_later()
+
+    with [_ | _] = others <- Apply.unvalidated_sources(document, source) do
+      Logger.warning(
+        "source #{Enum.join(others, ", ")} holds tables or functions and is not validated; " <>
+          "a later metadata migration is refused while a second source holds any"
+      )
+    end
+
+    if denied == :ok, do: :ok, else: :denied
+  end
+
+  # The loader reads the stored row as written, not as normalized. Denials or
+  # a load error there are warnings, as in `report_in_force/3`; it runs only
+  # when the normalized copy is not denied, so one fault is reported once.
+  defp report_as_written(repo, document, source) do
+    case Apply.validate_document(document, validation_opts(repo, source)) do
+      {:ok, %Snapshot{diagnostics: diagnostics}} ->
+        with {:denied, _line} <- DiagnosticFormat.denied(diagnostics) do
+          Logger.warning(
+            "the stored metadata as written is denied when the runtime reads it:\n" <>
+              Enum.map_join(diagnostics, "\n", &DiagnosticFormat.line/1)
+          )
+
+          warn_refused_later()
+        end
+
+      {:error, _kind, message} ->
+        Logger.warning("the stored metadata as written could not be read: " <> message)
+        warn_refused_later()
+    end
+  end
+
+  defp warn_refused_later,
+    do:
+      Logger.warning(
+        "the stored metadata is in force with denied rules; every later metadata migration " <>
+          "is refused until the denials are cleared"
+      )
 
   # Refuses on any deny, as stage 1 does without `:allow_denied`; logs each
   # diagnostic and the counts line when there are only warnings.

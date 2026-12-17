@@ -16,7 +16,9 @@ permissions granted on it.
 Use metadata migrations when the metadata should change together with the
 schema, in the same release and the same `mix ecto.migrate`. Keep
 [`mix authzura.metadata.apply`](metadata-apply.md) when you want to keep a
-metadata directory in your repository as the source of truth.
+metadata directory in your repository as the source of truth. To take over
+metadata that Hasura already stores, such as a production database, follow
+[Moving from a metadata directory](#moving-from-a-metadata-directory).
 
 The switch is one way. Once `config :authzura, metadata: :migrations` is
 set, `mix authzura.metadata.apply` and `mix authzura.metadata.convert`
@@ -24,7 +26,8 @@ refuse, because migration-made metadata is never overwritten from YAML.
 `Authzura.Sources.Hasura.Apply.run/2` does not read the config: it refuses
 when you pass `metadata: :migrations`, as the apply task does when the
 config is set. There is no task that turns migrations back into a
-directory.
+directory: the files [`mix authzura.metadata.dump`](#reading-the-current-metadata)
+writes are for reading, not for applying.
 
 ## Generator dependencies
 
@@ -52,43 +55,355 @@ written. The migration goes into the repo's migrations directory
 
 ## Moving from a metadata directory
 
-First, run the converter against a database that already holds the tables
-the directory tracks:
+Follow this from top to bottom, and stop at the first step that refuses. Every
+step up to Migrate only reads. Dry run and Convert come before the switch,
+because `mix authzura.metadata.apply` and `mix authzura.metadata.convert` refuse
+once it is made.
+
+| Step    | What you run                                                        | You are done when                                     |
+| ------- | ------------------------------------------------------------------- | ----------------------------------------------------- |
+| Read    | `mix authzura.metadata.dump`                                        | you have read the files and every `not covered:` line |
+| Dry run | `mix authzura.metadata.apply --dry-run`                             | it prints `unchanged at resource_version N`           |
+| Check   | `mix authzura.check --strict`                                       | you have read every line                              |
+| Convert | `mix authzura.metadata.convert`                                     | it wrote the baseline migration                       |
+| Edit    | the baseline file                                                   | `create:` is read from configuration                  |
+| Migrate | set `metadata: :migrations`, stop Hasura, run `mix ecto.migrate`    | the log says `metadata already matches the baseline`  |
+| Verify  | `mix authzura.check --strict`, `mix authzura.metadata.dump --check` | nothing differs from Read and Check                   |
+
+### Before you start
+
+- Use the metadata directory production serves: run `hasura metadata export`
+  against the production server, so the directory is not an older branch.
+- Add `igniter` and `yaml_elixir` to the dependencies (see
+  [Generator dependencies](#generator-dependencies)).
+- Migrations use one repo for the data and `hdb_catalog`. A database that keeps
+  `hdb_catalog` elsewhere cannot use them. Neither can one that stores a section
+  the helpers do not write (actions, custom types, inherited roles, remote
+  schemas, cron triggers and the other sections the dump lists as
+  `not covered`), or a second source that holds tables: convert and the baseline
+  refuse them.
+- Save the row as exact text. Do not use `pg_dump`, whose COPY text doubles
+  every backslash, or `jsonb`, which reorders keys and drops repeated ones:
+  `PSQL_HISTORY=/dev/null psql "$DATABASE_URL" -At -c "SELECT metadata FROM hdb_catalog.hdb_metadata WHERE id = 1" -o row.json`.
+  The file may hold secrets: keep it out of the repository.
+- Rehearse the whole list on a restored copy of the production database.
+- Point the repo at the production database for every step up to Convert (they
+  only read; Convert writes one file), in the dev environment where Igniter is
+  installed. Migrate runs in the production environment (see Migrate).
+- Reading is safe while Hasura runs. Only Migrate needs it stopped.
+
+### Read
+
+```bash
+mix authzura.metadata.dump --repo MyApp.Repo --dir priv/metadata
+```
+
+Read every file and every `not covered: <name>` line. `--repo` is the repo that
+holds `hdb_catalog`; the dump has no `--metadata-repo`. When the dump refuses it
+writes nothing (see [When a step refuses](#when-a-step-refuses)). After a refusal
+for an inline credential, go on to Dry run. The dump does not
+recognise every secret, so read the files before you commit them (see
+[What it refuses to dump](#what-it-refuses-to-dump)).
+
+### Dry run
+
+```bash
+mix authzura.metadata.apply --repo MyApp.Repo --dir hasura/metadata --dry-run --allow-denied
+```
+
+Always pass `--dry-run`. A run without it writes the directory over the stored
+metadata and changes the permissions production enforces. `--allow-denied` only
+keeps a dry run from stopping at a denied rule, so the change lines print; the
+Check step deals with the denials.
+
+The goal is `unchanged at resource_version N`. On `dry run: N tables changed`
+the lines above it name where the directory differs from the stored row. The
+stored row is what production enforces, so bring the directory to it (export it
+again, or edit it) and dry run again. A directory that still differs gives a
+baseline that does not equal the stored row, and Migrate refuses.
+
+### Check
+
+```bash
+mix authzura.check --repo MyApp.Repo --strict
+```
+
+Read every line, not the exit code. A `deny` line is a select permission that
+Authzura refuses at run time. A `warning` on `insert`, `update` or `delete` is a
+write rule that Authzura cannot enforce and so denies, such as `validate_input`
+or an operator it does not read:
+
+```text
+warning editor public.posts insert validate_input: {:unsupported, :validate_input}
+```
+
+Hasura honours such a rule. Only `--strict` makes the task exit 1 for it; without
+it the write denial passes unseen. For each line decide whether the denial is
+acceptable or the rule must be rewritten in a later migration.
+
+`mix authzura.metadata.convert` refuses while a select denial remains
+(`refused: N denied`). Clear those in Hasura, export the directory again and
+repeat the dry run before you go on. Write denials stop neither convert, the
+migration nor `apply`.
+
+### Convert
 
 ```bash
 mix authzura.metadata.convert --dir hasura/metadata --repo MyApp.Repo
 ```
 
-It writes `<timestamp>_authzura_metadata_baseline.exs`, and refuses when that
-migration already exists. It validates the configured source,
-`config :authzura, metadata_source:` (default `"default"`), the one source
-the migration helpers validate when the baseline runs. It refuses, writing
-nothing, when the directory defines actions, custom types or inherited
-roles, or any other section the helpers do not write, and when validation
-reports a deny.
+Run it before the switch. It writes `<timestamp>_authzura_metadata_baseline.exs`
+and refuses when that migration already exists, so delete an unmigrated one
+before you convert again. It validates the configured source,
+`config :authzura, metadata_source:` (default `"default"`), the one source the
+migration helpers validate. For its refusals see
+[When a step refuses](#when-a-step-refuses).
 
-Second, switch:
+### Edit
+
+The baseline's `create:` decides what it may do to a database. A database that
+already stores its metadata, such as production, must only confirm it
+(`create: false`). Dev, test and new databases must write it (`create: true`,
+the default). One file serves both when it reads the option from configuration.
+Change the converter's `baseline([...])` call, keeping its steps:
+
+```elixir
+defmodule MyApp.Repo.Migrations.AuthzuraMetadataBaseline do
+  use Ecto.Migration
+  use Authzura.Migration
+
+  def change do
+    baseline(
+      [
+        {{:source, "default"},
+         from: :absent,
+         to: %{
+           "kind" => "postgres",
+           "configuration" => %{
+             "connection_info" => %{"database_url" => %{"from_env" => "DATABASE_URL"}}
+           }
+         }},
+        {{:table, "default", "public.posts"}, from: :absent, to: %{}}
+      ],
+      create: Application.get_env(:my_app, :create_metadata, false)
+    )
+  end
+end
+```
+
+```exs
+# config/dev.exs and config/test.exs only
+config :my_app, create_metadata: true
+```
+
+Production never sets `create_metadata`, so it resolves to `false`. That is what
+protects it. With `create: true` a baseline writes the metadata when the
+database stores none, and writes over the row Hasura seeds on an empty database.
+A production run that reached the wrong, empty or restored database would then
+install the directory's rules as the permissions instead of refusing. With
+`create: false` that run raises `:missing_parent` and Ecto does not record the
+migration.
+
+A baseline with `create: false` writes nothing, to the metadata or the catalog.
+It passes only when the stored metadata equals the baseline, and it validates
+the metadata against the database as `mix authzura.check` does.
+
+### Migrate
+
+Switch first:
 
 ```elixir
 config :authzura, metadata: :migrations
 ```
 
-Third, run `mix ecto.migrate`. The baseline migration writes the metadata.
-On a database whose stored metadata already equals the baseline (a database
-you applied the directory to) it writes nothing and logs
-`metadata already matches the baseline`. On a database with no metadata row,
-or no `hdb_catalog`, it validates the result and creates the catalog if it is
-missing. It treats the row Hasura seeds when it first boots on an empty
-database the same way: a row with no tables, functions or other sections,
-whose every source is either the baseline's source of the same name or the
-`default` source Hasura stores with its default server settings. A source
-Hasura seeded with other settings (a different pool size, say) does not
-qualify. Against any other stored metadata it refuses, naming the first
-differing address and never a value.
+Run Migrate in the production environment, never in the dev shell where you
+converted: dev sets `create_metadata: true`, and `mix ecto.migrate` there would
+run `create: true`. Use `MIX_ENV=prod mix ecto.migrate` or the release's
+migrate command, against the production database. First check what that
+environment resolves:
+`bin/my_app eval 'Application.load(:my_app); IO.inspect(Application.get_env(:my_app, :create_metadata, false))'`
+must print `false`. Without a release, run the same expression with
+`MIX_ENV=prod mix run --no-start -e '...'`. `mix ecto.migrations` lists every other pending migration,
+which the same command runs too.
 
-Last, delete the YAML directory. Do not edit metadata in the Hasura console
-from now on: the next migration compares each `from:` with what is stored, so
-a console edit makes it refuse (see Rollback rules).
+1. Stop Hasura and everything else that writes metadata. The baseline reads
+   the row under an `EXCLUSIVE` lock on `hdb_catalog.hdb_metadata`, held to the end
+   of its transaction, so a writer waits for the commit instead of changing the
+   row between the check and the recorded version. Readers are not blocked.
+   Stopping the writers still keeps a waiting write from running afterwards.
+2. Note the row: `SELECT resource_version, md5(metadata::text) FROM hdb_catalog.hdb_metadata`.
+3. Run `mix ecto.migrate`. The log line `metadata already matches the baseline`
+   (logged at `:info`) means it passed. An equal row that holds event triggers
+   or a second source that is not Postgres is refused (`unsupported_section`),
+   not confirmed.
+4. Read the row again. Both values must be the ones you noted.
+
+A refusal writes nothing and Ecto does not record the migration, so Hasura may
+be started again (migrations that ran before it in the same command stay run).
+See [When a step refuses](#when-a-step-refuses). To repeat the dry run, take
+`metadata: :migrations` out of the configuration again first.
+
+A warning that says `every later metadata migration is refused until the denials
+are cleared` means the stored rules include denied ones. The baseline accepts
+them because they are already in force, but validation refuses every later
+metadata migration while any denial remains. The migration that clears them
+must rewrite or drop all of them: put every fix in one `transition/1`. The
+warning also names a second source that holds tables, which later migrations
+refuse the same way.
+
+### Verify
+
+```bash
+mix authzura.check --repo MyApp.Repo --strict
+mix authzura.metadata.dump --repo MyApp.Repo --dir priv/metadata --check
+```
+
+Both commands only read: point the repo at the production database. The check
+must print what the Check step printed. The dump check exits 1 and
+prints `stale: <path>` for every file that differs from the files you read and
+committed. A row with an inline credential never passes Read, so the dump check
+cannot run: compare the row's `resource_version` and md5 with the values noted
+in Migrate instead. Start Hasura only now. Do not edit metadata in its console from now
+on: the next migration compares each `from:` with what is stored, so a console
+edit makes it refuse (see [Rollback rules](#rollback-rules)). Delete the YAML
+directory last.
+
+### New databases
+
+A new database needs no care: dev, test and CI set `create_metadata: true`. The
+baseline validates the result and creates the catalog if it is missing. The
+`hdb_catalog` schema may already exist: when it holds none of the catalog's
+objects, the catalog is created beside what it holds. A partial catalog (some of
+its objects, but no `hdb_metadata` table), or an object of yours under a name
+the catalog needs, is refused, and so is a database Hasura uses only as a source
+(see [Applying metadata: Refusals](metadata-apply.md#refusals); a migration has
+no `--metadata-repo`, its own repo must hold the catalog). Before the first run
+on an existing schema, check who owns it and what others may do in it (see
+[Security: Writing metadata](security.md#writing-metadata)).
+
+The row Hasura seeds when it first boots on an empty database counts as no row:
+no tables, functions or other sections, and every source either the baseline's
+source of the same name or the `default` source Hasura stores with its default
+server settings. A source seeded with other settings (a different pool size,
+say) does not qualify. Against any other stored metadata `create: true` refuses,
+naming the first differing address.
+
+### When a step refuses
+
+Every refusal names a place and never a value. A migration that refuses writes
+nothing.
+
+- "differs from the baseline at ..." (`:mismatch`): the directory is not what is
+  stored. Take the switch out, repeat Dry run until it is unchanged, delete the
+  unmigrated baseline and convert again. A place that names only a source or a
+  table points at its form or position, such as a different `connection_set`
+  order. When Dry run is already unchanged, the row may store that object more
+  than once: see the next item.
+- "is stored more than once" (`:mismatch`, from a step or the generator, and
+  behind a baseline place whose object the row repeats): someone edited the row
+  outside Hasura. Keep the copy you intend and
+  [repair the row](#repairing-a-stored-row-by-hand).
+- "holds a key more than once at ..." (`:repeated_key`): JSON readers disagree on
+  which copy counts. [Repair the row](#repairing-a-stored-row-by-hand).
+- "does not read back exactly as it is stored" (`:inexact_document`): a number
+  has more digits than a float holds, or the text is not JSON, so a write would
+  change it. Shorten the number in the row.
+- "holds a \u0000 character" (`:null_character`): PostgreSQL cannot store it as
+  `jsonb`. Remove it from the row.
+- "unexpected keys in ..." and `invalid (stored)` or `invalid (candidate)`
+  (`:invalid_value`): Hasura ignores a key it does not know, so a rule that holds
+  one reads tighter than it is. Remove it (`localPresets` in old YAML is one), in
+  the directory or in the row. `unsupported_section` names a section that
+  migrations do not write; remove it, or do not use migrations.
+- A credential in a `validate_input` header or URL, or inline in a connection:
+  see [A secret in a validation webhook](#a-secret-in-a-validation-webhook).
+- `refused: N denied` from convert or `apply`: clear the select denials (see
+  Check). From a migration (`:denied`): the result holds a denied permission;
+  rewrite it. Rolling back the repair of a null schema (down restores the
+  `schema: null` that the runtime reader denies) is refused as `:denied` too.
+- `:missing_parent`: no `hdb_catalog`, or no metadata row. This is the wrong
+  database or an empty restore. Do not set `create: true` to make it pass.
+- `:catalog`: the message says `hdb_catalog` is partial, holds several rows or a
+  row id other than 1, or "belongs to another engine version" (Authzura supports
+  catalog version 48, see
+  [Supported Hasura engine versions](metadata-apply.md#supported-hasura-engine-versions)).
+  "changed since it was read" and "locked by another writer" mean another writer
+  holds or changed the row: stop it and run again. "did not take the write"
+  means a trigger or rule on `hdb_metadata` changed it: remove it.
+- `:unvalidated_sources`, `:source_not_found`: another source holds tables, or
+  the configured `metadata_source` is not stored. Migrations validate one source.
+
+#### A secret in a validation webhook
+
+The dump, the converter and the generator refuse a `validate_input` header with a
+literal `value`, a `validate_input` URL with userinfo or a query string, and an
+inline `database_url` or password, because they would write the secret to a file.
+Hasura accepts them, so a database may hold one. A token in the path of a URL is
+not caught.
+
+A step is Elixir, so the file can read the secret when the migration runs. Run
+Convert on a copy of the directory in which the header says
+`value_from_env: NAME` and the URL is an env template such as `{{NAME_URL}}`.
+Then edit the migration: replace the `"value_from_env" => "NAME"` pair with
+`"value" => System.fetch_env!("NAME")`, and the `"url"` value with
+`System.fetch_env!("NAME_URL")`. The baseline equals the stored row only while
+the variable holds the stored value, so set it wherever the migration runs.
+
+Changing only the YAML to `value_from_env` does not remove the literal from the
+row, and `create: false` then refuses with `:mismatch`. To remove it, add a later
+migration with a `replace_permission/4` whose `from:` holds the
+`System.fetch_env!` value and whose `to:` holds `value_from_env`, and give Hasura
+that variable too.
+
+#### Repairing a stored row by hand
+
+`apply` cannot fix a row that Authzura refuses to read. The change is live at
+once for an application that reads it through Authzura, so repair a restored
+copy first and run Read, Dry run and Check there. Then, on production:
+
+1. For a repeated key, first export the metadata from Hasura while it still runs:
+   the export shows the copy Hasura enforces. Then stop Hasura, export the row as
+   in "Before you start", and note
+   `SELECT resource_version, md5(metadata::text) FROM hdb_catalog.hdb_metadata`.
+2. Copy `row.json` to `fixed.json` and change only the place the refusal named.
+   For a repeated key keep the copy Hasura's export shows. Until the row is
+   repaired, `jsonb` and so a running Authzura read the last copy, so the repair
+   can change what Authzura enforces.
+3. Save this as `repair.sql`. It reads the text from the file, so the secret
+   reaches neither the shell history nor `psql`'s history, and it commits only
+   when exactly one row still matches the export:
+
+```sql
+\set ON_ERROR_STOP on
+\set fixed `cat fixed.json`
+BEGIN;
+WITH u AS (
+  UPDATE hdb_catalog.hdb_metadata
+     SET metadata = :'fixed'::json, resource_version = resource_version + 1
+   WHERE id = 1 AND resource_version = :version AND md5(metadata::text) = :'digest'
+  RETURNING 1)
+SELECT count(*) = 1 AS ok FROM u \gset
+\if :ok
+  COMMIT;
+\else
+  ROLLBACK;
+  \echo refused: the row changed since it was exported
+\endif
+```
+
+4. Keep the text out of the server log, which holds whole statements when one
+   fails, is slow or is logged by default. Run `jq empty fixed.json`, which fails
+   on invalid JSON, and check that `SHOW log_statement` is `none` or `ddl` and
+   `SHOW log_min_duration_statement` is `-1`.
+5. Run `PSQL_HISTORY=/dev/null psql "$DATABASE_URL" -v version=N -v digest=MD5 -f repair.sql`.
+6. Check that `md5(metadata::text)` equals `printf %s "$(cat fixed.json)" | md5`
+   (`md5sum` on Linux; the file ends with a newline the row does not hold), then
+   run Read and Dry run again.
+
+To restore the saved row, run the same file with `row.json` in place of
+`fixed.json`, and the current version and md5. The text comes back byte for byte;
+only `resource_version` has moved. This is the one case where editing
+`hdb_catalog.hdb_metadata` by hand is right.
 
 ## Generating a migration
 
@@ -306,8 +621,9 @@ addresses are `{:source, source}`, `{:table, source, table}`,
 `{:function, source, function}` and
 `{:function_permission, source, function, role}`.
 
-`baseline/1` is the converter's helper and is not written by hand: it
-replays creation steps onto an empty document.
+`baseline/2` is the converter's helper and is not written by hand: it
+replays creation steps onto an empty document. Its one option is `create:`
+(default `true`); see [Edit](#edit).
 
 ## Rollback rules
 
@@ -325,6 +641,115 @@ documentation.
 
 The baseline cannot be rolled back: down raises `Ecto.MigrationError`.
 
+## Reading the current metadata
+
+Migrations record changes, not the result. To keep the current rules where
+people can read and review them, dump the stored metadata into your
+repository after each metadata migration, and commit both together:
+
+```bash
+mix ecto.migrate
+mix authzura.metadata.dump --repo MyApp.Repo --dir priv/metadata
+```
+
+The task only reads the database. It writes one JSON file per table and
+function, each holding the stored entry:
+
+| File                                 | Holds                                         |
+| ------------------------------------ | --------------------------------------------- |
+| `source.json`                        | the source entry without tables and functions |
+| `tables/<schema>.<table>.json`       | one table's entry, with its permissions       |
+| `functions/<schema>.<function>.json` | one function's entry, with its permissions    |
+
+Keys are sorted at every depth and lists keep their stored order, so the same
+metadata always gives the same bytes, and a diff shows only what changed.
+
+| Flag            | Meaning                                                                      |
+| --------------- | ---------------------------------------------------------------------------- |
+| `--repo R`      | required: the repo holding `hdb_catalog.hdb_metadata` (no `--metadata-repo`) |
+| `--dir DIR`     | required: the directory to write to, created when missing                    |
+| `--check`       | compare the directory with the database and write nothing                    |
+| `--source NAME` | the source (default: `config :authzura, metadata_source:`, else `"default"`) |
+
+The files cover that one source, and neither mode compares anything else. When
+the database stores another source, or another top-level section that is not
+empty (actions, say), both modes print `not covered: <name>` for it. Inherited
+roles change what a role may read, so a database that stores any is refused.
+
+Writing owns the `tables/` and `functions/` folders inside `--dir`: it deletes
+any other `.json` file or symbolic link directly inside them (`.JSON` too), so
+a dropped table's file goes away, and any `.authzura-tmp` file an interrupted
+run left there or in `--dir` itself (`.source.json.authzura-tmp`), and prints
+`deleted: <path>` for each. It deletes nothing else, and leaves other files in
+`--dir` alone. To protect files of your own it refuses to write when
+`source.json` names another source, when there is no `source.json` and either
+folder holds a `.json` file, when `--dir` is empty text, and when `tables`,
+`functions` or a file it would write is a symbolic link. `--check` deletes
+nothing: it reports those files as `stale`.
+
+It prints names and paths, never metadata values, and ends with
+`dumped N files`. A write that fails can leave a partial dump: run it again.
+With `--check` it ends with `unchanged`, or prints one `stale: <path>` line for
+each file that differs, is missing or is extra, and exits 1.
+
+### Checking the files in a test
+
+Run the check in CI against a migrated database:
+
+```bash
+mix authzura.metadata.dump --repo MyApp.Repo --dir priv/metadata --check
+```
+
+or assert in your test suite that this call returns `:ok`. It returns
+`{:stale, paths}` when the files do not match. The source defaults to
+`config :authzura, metadata_source:`; `source_name:` names another:
+
+```elixir
+Authzura.Sources.Hasura.Dump.check(MyApp.Repo, "priv/metadata", source_name: "default")
+```
+
+### What it refuses to dump
+
+Everything is checked before the first file is written or deleted. The task
+refuses, naming the place and never the value (a database whose source has
+event triggers, for example, cannot be dumped):
+
+- a source that may hold a credential inline, in its main connection, a read
+  replica or a connection set member: a `database_url` that is a string, a
+  `password` in `connection_parameters`, a `from_env` that is no environment
+  variable name, a setting that holds a URL or a `password=` pair, or a
+  setting Authzura does not know. Give the URL as
+  `from_env` or `dynamic_from_file`; `connection_parameters` without a
+  password is accepted
+- a permission's `validate_input` with a header that holds a literal `value`,
+  or a `url` with userinfo or a query string (see
+  [A secret in a validation webhook](#a-secret-in-a-validation-webhook))
+- a table or function entry, or a permission in it, with a key Authzura does not
+  know. Hasura ignores such a key, so a misspelt `check` or `backend_only`
+  would make a rule read tighter than it is
+- inherited roles, and a section of the source Authzura does not write, such
+  as event triggers, whose headers may hold a secret
+- a schema, table or function name that holds anything but ASCII letters,
+  digits and `_`, and two names that differ only by letter case, which some
+  file systems store as one file
+- a source the database does not store, a source whose `tables` is missing or
+  null, and a database that stores no metadata
+- a row that does not read back as stored (see
+  [When a step refuses](#when-a-step-refuses))
+
+Read the first dump before you commit it. These are not recognised as secrets
+and are written as stored:
+
+- a literal in a permission filter, a check or a column preset
+- the free text of any `comment`
+- a token in the path of a `validate_input` URL
+- the text of a `connection_template`
+- a credential in the `username`, `host` or `database` of
+  `connection_parameters`, or in `dynamic_from_file`, unless it looks like a
+  URL or a `password=` pair
+- a password given as a `from_env` name, when it holds only letters, digits
+  and `_`
+
 ## Dependents
 
 A step never cascades. Dropping an object that has dependents (a table with
@@ -340,7 +765,8 @@ generate the list with `--drop`.
 - The write waits for the metadata row's lock for at most the migration's
   `lock_timeout`, as the migration or the session set it. When neither sets
   one, the write applies a 5 second `lock_timeout` to itself, so a migration
-  never waits forever behind another writer, and puts back the value it
+  never waits forever behind another writer (the baseline's lock on the
+  table waits the same way), and puts back the value it
   found, so the migration's later commands are unaffected. A lock not
   granted in time raises `Authzura.Migration.Error` of kind `:catalog`, and
   the migration rolls back.

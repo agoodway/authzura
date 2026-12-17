@@ -15,7 +15,11 @@ defmodule Authzura.Integration.NativeEquivalenceTest do
     Fixture.seed!(Repo)
     HasuraFixture.put_metadata!(Repo, Fixture.metadata())
     install_roles()
-    start_supervised!({Authzura, name: @hasura, repo: Repo, poll_interval: nil})
+
+    start_supervised!(
+      {Authzura,
+       name: @hasura, repo: Repo, source: {Authzura.Sources.Hasura, []}, poll_interval: nil}
+    )
 
     start_supervised!(
       {Authzura,

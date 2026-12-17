@@ -569,6 +569,100 @@ defmodule Authzura.Sources.Hasura.TransitionTest do
     end
   end
 
+  describe "an address that more than one stored entry matches" do
+    @short "a"
+    @long %{"schema" => "public", "name" => "a"}
+    @orders [
+      {"short then long", [@short, @long]},
+      {"long then short", [@long, @short]},
+      {"long then long", [@long, @long]}
+    ]
+
+    for {order, names} <- @orders do
+      test "is refused for a table, a function and what they hold: #{order}" do
+        names = unquote(Macro.escape(names))
+        a = {"public", "a"}
+
+        doc =
+          document(
+            for(name <- names, do: %{"table" => name, "select_permissions" => [select("user")]}),
+            for(name <- names, do: %{"function" => name, "permissions" => [%{"role" => "user"}]})
+          )
+
+        for {address, value, label} <- [
+              {{:table, "default", a}, %{}, "table public.a"},
+              {{:permission, "default", a, :select, "user"}, sel(), "table public.a"},
+              {{:function, "default", a}, %{}, "function public.a"},
+              {{:function_permission, "default", a, "user"}, %{}, "function public.a"}
+            ],
+            {from, to} <- [{value, :absent}, {value, %{"secret" => "hunter2"}}, {:absent, value}],
+            direction <- [:up, :down] do
+          error = error(doc, [{address, from: from, to: to}], direction)
+          assert %Error{kind: :mismatch, address: ^address} = error
+
+          message = Exception.message(error)
+          assert message =~ "source default, #{label} is stored more than once"
+          refute message =~ "hunter2"
+        end
+      end
+    end
+
+    test "is refused for a source and for a role" do
+      doc =
+        document([table("public", "a", %{"select_permissions" => [select("r"), select("r")]})])
+
+      address = {:permission, "default", {"public", "a"}, :select, "r"}
+
+      assert %Error{kind: :mismatch} =
+               error = error(doc, [{address, from: sel(), to: :absent}])
+
+      assert Exception.message(error) =~ "select permission for role r is stored more than once"
+
+      doc = Map.update!(doc, "sources", &(&1 ++ &1))
+      assert %Error{kind: :mismatch} = error = error(doc, [{address, from: sel(), to: :absent}])
+      assert Exception.message(error) =~ "(source default is stored more than once)"
+    end
+
+    test "is not matched by an entry that is not an object, which stays as stored" do
+      held = %{"select_permissions" => [select("r"), "marker_value"]}
+      doc = document([table("public", "a", held), "marker_value"], ["marker_value"])
+      doc = Map.update!(doc, "sources", &(&1 ++ ["marker_value"]))
+      a = {"public", "a"}
+
+      for step <- [
+            {{:permission, "default", a, :select, "r"}, from: sel(), to: :absent},
+            {{:permission, "default", a, :select, "s"}, from: :absent, to: sel()},
+            {{:table, "default", a}, from: %{}, to: %{"configuration" => %{}}},
+            {{:table, "default", {"public", "b"}}, from: :absent, to: %{}},
+            {{:function, "default", a}, from: :absent, to: %{}}
+          ] do
+        assert {:ok, changed} = Transition.apply_steps(doc, [step], :up)
+        assert "marker_value" in changed["sources"]
+        assert "marker_value" in hd(changed["sources"])["tables"]
+        assert "marker_value" in hd(changed["sources"])["functions"]
+      end
+    end
+
+    test "reads a null list as absent" do
+      doc = document([table("public", "a", %{"select_permissions" => nil})])
+
+      steps = [
+        {{:permission, "default", {"public", "a"}, :select, "r"}, from: :absent, to: sel()}
+      ]
+
+      assert {:ok, changed} = Transition.apply_steps(doc, steps, :up)
+      assert changed == document([table("public", "a", %{"select_permissions" => [select("r")]})])
+      assert [{{:source, _}, _}, {{:table, _, _}, _}] = Baseline.steps(doc)
+    end
+
+    test "does not stop a step on another address" do
+      doc = document([table("public", "a"), table("public", "a"), table("public", "b")])
+
+      assert up_down!(doc, [{{:table, "default", {"public", "b"}}, from: %{}, to: :absent}]) ==
+               document([table("public", "a"), table("public", "a")])
+    end
+  end
+
   describe "errors" do
     test "malformed input" do
       assert %Error{kind: :invalid_step} = error(base(), [:nope])
@@ -657,6 +751,27 @@ defmodule Authzura.Sources.Hasura.TransitionTest do
 
       assert {:ok, ^document} =
                Transition.replay(Baseline.steps(document))
+    end
+
+    test "addresses tables and functions named without a schema, as fetch/2 does" do
+      document = %{
+        "version" => 3,
+        "sources" => [
+          %{
+            "name" => "default",
+            "tables" => [%{"table" => "a", "configuration" => %{"x" => 1}}],
+            "functions" => [
+              %{"function" => %{"name" => "f"}, "permissions" => [%{"role" => "r"}]}
+            ]
+          }
+        ]
+      }
+
+      steps = Baseline.steps(document)
+      assert {:table, "default", {"public", "a"}} in Enum.map(steps, &elem(&1, 0))
+
+      for {address, opts} <- steps,
+          do: assert({:ok, opts[:to]} == Transition.fetch(document, address))
     end
 
     test "keeps function permissions in stored order" do

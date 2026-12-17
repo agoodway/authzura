@@ -1,6 +1,8 @@
 defmodule Authzura.Util do
   @moduledoc "Small helpers shared across Authzura's modules."
 
+  alias Jason.OrderedObject
+
   @directions Map.new(
                 ~w(asc desc asc_nulls_first asc_nulls_last desc_nulls_first desc_nulls_last)a,
                 &{&1, &1}
@@ -66,6 +68,25 @@ defmodule Authzura.Util do
       end
     end)
   end
+
+  @doc """
+  `term`, decoded JSON, with every map as a `Jason.OrderedObject` in key
+  order, so `Jason` encodes equal terms to the same bytes. Lists keep their
+  order.
+
+      iex> Jason.encode!(Authzura.Util.sort_keys(%{"b" => [%{"d" => 1, "c" => 2}], "a" => nil}))
+      ~s({"a":null,"b":[{"c":2,"d":1}]})
+  """
+  @spec sort_keys(term()) :: term()
+  def sort_keys(map) when is_plain_map(map) do
+    map
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.map(fn {key, value} -> {key, sort_keys(value)} end)
+    |> OrderedObject.new()
+  end
+
+  def sort_keys(list) when is_list(list), do: Enum.map(list, &sort_keys/1)
+  def sort_keys(term), do: term
 
   @doc """
   Reads a sort direction given as an atom or the same name as a string,

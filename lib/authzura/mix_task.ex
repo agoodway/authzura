@@ -3,6 +3,7 @@ defmodule Authzura.MixTask do
   # Repo resolution, startup and argument parsing shared by the `authzura.*`
   # mix tasks.
 
+  alias Authzura.Sources.Hasura.MigrationRunner
   alias Authzura.Store
 
   @hint "Check the repo's connection settings and that hdb_catalog exists."
@@ -33,6 +34,10 @@ defmodule Authzura.MixTask do
     {:ok, _apps} = Application.ensure_all_started([:ecto_sql, :postgrex])
     repos |> Enum.uniq() |> Enum.each(&start_repo/1)
   end
+
+  @doc "The `--source` of `opts`, by default the configured source."
+  @spec source(keyword()) :: String.t()
+  def source(opts), do: Keyword.get_lazy(opts, :source, &MigrationRunner.source_name/0)
 
   @doc "The bounded, printable kind of a load error."
   @spec kind(term()) :: String.t()

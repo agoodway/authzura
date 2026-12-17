@@ -102,8 +102,11 @@ defmodule Authzura.Sources.Hasura.Apply do
 
   A dry run reads the stored row and compares it with the candidate. It
   takes no lock, creates no catalog and writes nothing, so it needs only
-  `SELECT` on `hdb_catalog.hdb_metadata` (and nothing when there is no
-  `hdb_catalog` yet).
+  `USAGE` on the `hdb_catalog` schema and `SELECT` on its `hdb_metadata` and
+  `hdb_version`: only `USAGE` when the schema exists without the catalog, and
+  nothing when there is no `hdb_catalog` yet. It applies the same refusals as
+  a run that writes (a denied rule, and a warning with `:strict`), so pass
+  `:allow_denied` to read the changes past a denial.
 
   ## Options
 
@@ -203,9 +206,12 @@ defmodule Authzura.Sources.Hasura.Apply do
     end
   end
 
+  @doc false
   # Database errors raised inside `fun` become a bounded error kind and a
   # failure line that names the Postgres error code, never the error text.
-  defp guarded(fun) do
+  @spec guarded((-> result)) :: result | {:error, {:database, Store.error_kind(), String.t()}}
+        when result: term()
+  def guarded(fun) do
     fun.()
   rescue
     error in [DBConnection.ConnectionError, Postgrex.Error] ->

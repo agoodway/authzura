@@ -14,8 +14,9 @@ defmodule Authzura.Sources.Hasura.MigrationGenerator do
   # Without `drop?` it reads nothing from the database.
 
   alias Authzura.Model.{Diagnostic, Relationship, Snapshot}
-  alias Authzura.Sources.Hasura.{Apply, Transition}
-  alias Authzura.Sources.Hasura.Transition.Generate
+  alias Authzura.Sources.Hasura.{Apply, Normalize, Transition}
+  alias Authzura.Sources.Hasura.Normalize.{Parse, Sections}
+  alias Authzura.Sources.Hasura.Transition.{Baseline, Generate}
   alias Authzura.Store
 
   @doc """
@@ -31,11 +32,36 @@ defmodule Authzura.Sources.Hasura.MigrationGenerator do
   @spec steps(module(), map() | nil, [Transition.address()], boolean(), String.t()) ::
           {:ok, [Transition.step()], [Transition.address()]}
           | {:error, :refused | Store.error_kind(), String.t()}
-  def steps(_repo, document, addresses, false, _source) do
+  def steps(repo, document, addresses, drop?, source) do
+    with :ok <- well_formed(document), do: steps_for(repo, document, addresses, drop?, source)
+  end
+
+  # A document holding a section the migrations refuse (an event trigger, for
+  # one) is refused before any step is generated, so its values never reach
+  # the screen or a file. The error names the place, never a value.
+  defp well_formed(document) do
+    with {:error, %Normalize.Error{} = error} <- check_document(document),
+         do:
+           {:error, :refused,
+            "the stored metadata is not well formed: #{Exception.message(error)}"}
+  end
+
+  defp check_document(document) do
+    with :ok <- Baseline.check_shape(document), do: check_sections(document)
+  end
+
+  defp check_sections(document) do
+    case Parse.run(fn -> Sections.check!(document, :stored) end) do
+      {:ok, :ok} -> :ok
+      {:error, %Normalize.Error{} = error} -> {:error, %{error | side: :stored}}
+    end
+  end
+
+  defp steps_for(_repo, document, addresses, false, _source) do
     with {:ok, steps} <- generate(document, addresses, []), do: {:ok, steps, []}
   end
 
-  def steps(repo, document, addresses, true, source) do
+  defp steps_for(repo, document, addresses, true, source) do
     with {:ok, before} <- snapshot(repo, document, source),
          {:ok, steps} <-
            generate(document, addresses, drop: true, targets: targets(before, source)),

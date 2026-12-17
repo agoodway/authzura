@@ -116,7 +116,7 @@ defmodule Authzura.MixProject do
   end
 
   defp description do
-    "Enforces Hasura v2 and native PostgreSQL permissions on Ecto queries."
+    "Database-first role-based access control for Ecto and PostgreSQL, with Hasura compatibility."
   end
 
   defp package do
@@ -134,10 +134,11 @@ defmodule Authzura.MixProject do
       main: "readme",
       extras: [
         "README.md",
-        "docs/guides/configuration.md",
         "docs/guides/native.md",
         "docs/guides/querying.md",
+        "docs/guides/configuration.md",
         "docs/guides/security.md",
+        "docs/guides/hasura.md",
         "docs/guides/compatibility.md",
         "docs/guides/metadata-apply.md",
         "docs/guides/metadata-migrations.md",
@@ -172,11 +173,16 @@ defmodule Authzura.MixProject do
           Authzura.Sources.Hasura.Project.Error,
           Authzura.Sources.Hasura.Normalize.Error
         ],
-        "Metadata migrations": [Authzura.Migration, Authzura.Migration.Error],
+        "Metadata migrations": [
+          Authzura.Migration,
+          Authzura.Migration.Error,
+          Authzura.Sources.Hasura.Dump
+        ],
         "Mix tasks": [
           Mix.Tasks.Authzura.Check,
           Mix.Tasks.Authzura.Metadata.Apply,
           Mix.Tasks.Authzura.Metadata.Convert,
+          Mix.Tasks.Authzura.Metadata.Dump,
           Mix.Tasks.Authzura.Gen.MetadataMigration
         ],
         "Internals (implementation reference)": ~r/^Authzura\./

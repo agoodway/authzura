@@ -4,8 +4,8 @@ defmodule Authzura.ReadmeExamplesTest do
   fixture database.
 
   The examples are written for `MyApp`; `@names` maps them onto the test
-  fixtures, and the blocks run in document order (the README, then the guides
-  in `@guides` order), sharing their bindings.
+  fixtures. The README's blocks run on their own, as one quick start. The
+  guides' blocks run in `@guides` order, sharing their bindings.
   Blocks that are configuration, not code to run, are listed in `@static`
   and checked on their own. A block in neither list fails the test, so a new
   example cannot be added without being run here.
@@ -13,14 +13,13 @@ defmodule Authzura.ReadmeExamplesTest do
 
   use Authzura.CommittedCase
 
-  alias Authzura.{HasuraFixture, Options}
+  alias Authzura.{HasuraFixture, MigrationHelpers, Options}
   alias Authzura.Native.Migration.Runner
   alias Authzura.Test.Schemas.Article
 
-  @guides ~w(configuration querying security compatibility metadata-apply metadata-migrations native)
+  @guides ~w(hasura configuration querying security compatibility metadata-apply metadata-migrations native)
   @guide_paths Enum.map(@guides, &"docs/guides/#{&1}.md")
   @configuration File.read!("docs/guides/configuration.md")
-  @documents Enum.map(["README.md" | @guide_paths], &File.read!/1)
 
   @instance Authzura.ReadmeExamples
   @handler Authzura.ReadmeExamples.Telemetry
@@ -40,11 +39,15 @@ defmodule Authzura.ReadmeExamplesTest do
   @comments {"public", "comments"}
   @users {"public", "users"}
 
-  @blocks Enum.flat_map(@documents, fn document ->
-            ~r/```elixir\n(.*?)```/s
-            |> Regex.scan(document, capture: :all_but_first)
-            |> List.flatten()
-          end)
+  blocks = fn path ->
+    ~r/```elixir\n(.*?)```/s
+    |> Regex.scan(File.read!(path), capture: :all_but_first)
+    |> List.flatten()
+  end
+
+  @readme_blocks blocks.("README.md")
+  @guide_blocks Enum.flat_map(@guide_paths, blocks)
+  @blocks @readme_blocks ++ @guide_blocks
 
   defp metadata do
     HasuraFixture.metadata([
@@ -101,7 +104,12 @@ defmodule Authzura.ReadmeExamplesTest do
     )
 
     HasuraFixture.put_metadata!(Repo, metadata())
-    start_supervised!({Authzura, name: @instance, repo: Repo, poll_interval: nil})
+
+    start_supervised!(
+      {Authzura,
+       name: @instance, repo: Repo, source: {Authzura.Sources.Hasura, []}, poll_interval: nil}
+    )
+
     :ok = Authzura.reload(@instance)
     on_exit(fn -> :telemetry.detach("authzura-log") end)
   end
@@ -130,7 +138,7 @@ defmodule Authzura.ReadmeExamplesTest do
   end
 
   defp run_blocks(binding) do
-    @blocks
+    @guide_blocks
     |> Enum.reject(&static?/1)
     |> Enum.reduce(binding, fn block, binding ->
       {result, binding} = block |> substitute() |> Code.eval_string(binding)
@@ -138,6 +146,33 @@ defmodule Authzura.ReadmeExamplesTest do
       binding
     end)
   end
+
+  # The README configures a native instance under the name the guides give
+  # their Hasura one.
+  defp run_readme("def deps do" <> _, binding), do: binding
+
+  defp run_readme("defmodule MyApp.Repo.Migrations" <> _ = block, binding) do
+    version = 20_990_101_000_000 + length(binding)
+    path = "#{version}_readme.exs"
+    {^version, module} = MigrationHelpers.compile!(Repo, path, substitute(block))
+    assert :ok = Ecto.Migrator.up(Repo, version, module, log: false)
+    [{:"migration_#{version}", module} | binding]
+  end
+
+  defp run_readme(block, binding) do
+    {_, binding} = block |> readme_names() |> substitute() |> Code.eval_string(binding)
+
+    if String.starts_with?(block, "children = [") do
+      assert [Repo, {Authzura, opts} = child] = binding[:children]
+      start_supervised!(child)
+      assert :ok = Authzura.reload(opts[:name])
+    end
+
+    binding
+  end
+
+  defp readme_names(block),
+    do: String.replace(block, "MyApp.Authz", "Authzura.ReadmeExamples.Native")
 
   defp setup_native("policy_steps = " <> _, steps) do
     assert {:ok, :ok} = Repo.transaction(fn -> Runner.run(Repo, steps, :up) end)
@@ -195,6 +230,17 @@ defmodule Authzura.ReadmeExamplesTest do
       {value, _binding} = Code.eval_string(documented)
       assert Map.fetch!(defaults, String.to_existing_atom(name)) == value, name
     end
+  end
+
+  test "the README quick start runs from its migrations to its reads" do
+    binding = Enum.reduce(@readme_blocks, [], &run_readme/2)
+
+    assert Enum.sort_by(binding[:articles], & &1.id) == [
+             %{id: 1, title: "one", status: "draft"},
+             %{id: 2, title: "two", status: "published"}
+           ]
+
+    assert [%{id: 1, title: "one"}] = binding[:drafts]
   end
 
   test "the examples run, in order, and return what the guide says" do

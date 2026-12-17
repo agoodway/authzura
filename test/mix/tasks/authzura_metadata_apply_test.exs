@@ -11,8 +11,7 @@ defmodule Mix.Tasks.Authzura.Metadata.ApplyTest do
   @args ["--repo", "Authzura.Test.Repo", "--dir", @dir]
 
   setup do
-    HasuraFixture.reset_catalog!(Repo)
-    on_exit(fn -> HasuraFixture.reset_catalog!(Repo) end)
+    HasuraFixture.isolate_catalog!(Repo)
   end
 
   defp run_split(args), do: MixTaskHelpers.run_split(Apply, args)

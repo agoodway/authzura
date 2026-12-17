@@ -46,6 +46,38 @@ defmodule Authzura.Sources.Hasura.Normalize do
 
   alias Authzura.Sources.Hasura.Normalize.{Error, Parse, Sections, Source}
 
+  @inherited_role_keys ~w(role_name role_set)
+
+  @doc """
+  Refuses a key that no parser of `document` reads, and any key that is not
+  a string, naming the place and never the key. The engine ignores a key it
+  does not know, so a rule that holds one can read tighter than it is, and
+  `document/2` would drop it without a word. `side` marks the error `:stored`
+  or `:candidate`.
+  """
+  @spec known_keys(term(), Error.side()) :: :ok | {:error, Error.t()}
+  def known_keys(document, side) do
+    case Parse.run(fn -> document_keys!(document) end) do
+      {:ok, :ok} -> :ok
+      {:error, %Error{} = error} -> {:error, %{error | side: side}}
+    end
+  end
+
+  defp document_keys!(document) when is_map(document) do
+    string_keys!(Map.delete(document, "sources"), [])
+    known_keys!(document, Sections.top_level_keys(), [], "the document")
+
+    for role <- maps(Map.get(document, "inherited_roles")),
+        do: known_keys!(role, @inherited_role_keys, ["inherited_roles"], "an inherited role")
+
+    for {source, i} <- document |> Map.get("sources") |> maps() |> Enum.with_index(),
+        do: Source.known_keys!(source, ["sources", Sections.source_label(source, i)])
+
+    :ok
+  end
+
+  defp document_keys!(_document), do: :ok
+
   @doc """
   Normalizes `candidate`. `baseline` is the stored document, or `nil` when
   nothing is stored. It is scanned for unsupported sections, which are
@@ -61,7 +93,9 @@ defmodule Authzura.Sources.Hasura.Normalize do
     Parse.run(fn ->
       Sections.check!(candidate, :candidate)
       Sections.check!(baseline, :stored)
-      candidate |> object!([]) |> top_level!() |> keep_stored_order(baseline)
+      normalized = candidate |> object!([]) |> top_level!() |> keep_stored_order(baseline)
+      with {:error, error} <- known_keys(candidate, :candidate), do: raise(error)
+      normalized
     end)
   end
 

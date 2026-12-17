@@ -22,7 +22,12 @@ defmodule Authzura.Integration.StoreReloadTest do
 
     HasuraFixture.put_metadata!(Repo, metadata)
 
-    store = start_supervised!({Authzura, name: instance, repo: Repo, poll_interval: nil})
+    store =
+      start_supervised!(
+        {Authzura,
+         name: instance, repo: Repo, source: {Authzura.Sources.Hasura, []}, poll_interval: nil}
+      )
+
     # Returns once the first load (run in handle_continue) has finished.
     :sys.get_state(store)
     {:ok, instance: instance}

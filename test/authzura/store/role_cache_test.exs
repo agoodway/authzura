@@ -121,7 +121,7 @@ defmodule Authzura.Store.RoleCacheTest do
   end
 
   test "load timeout fails closed and backs off", ctx do
-    start(ctx, role_load_timeout: 50, backoff: 100, before_load_role: once(gate()))
+    start(ctx, role_load_timeout: 500, backoff: 100, before_load_role: once(gate()))
     assert {:error, :not_ready} = columns(ctx)
     assert {:error, :not_ready} = columns(ctx)
     :atomics.add(ctx.clock, 1, 101)

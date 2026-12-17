@@ -1,9 +1,12 @@
--- Vendored verbatim from Hasura graphql-engine v2.50.1,
+-- Vendored from Hasura graphql-engine v2.50.1,
 -- server/src-rsr/initialise.sql
 -- (https://github.com/hasura/graphql-engine), licensed under the Apache
 -- License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
--- Copyright Hasura, Inc. Everything below this header is unmodified upstream
--- text. It expects the hdb_catalog schema and the pgcrypto extension to exist.
+-- Copyright Hasura, Inc. Everything below this header is upstream text with
+-- one modification: gen_hasura_uuid is created with CREATE FUNCTION, where
+-- upstream has CREATE OR REPLACE FUNCTION, so it never replaces a function
+-- that exists. It expects the hdb_catalog schema and the pgcrypto extension to
+-- exist.
 
 /* We define our own uuid generator function that uses gen_random_uuid() underneath.
 Since the column default is not directly referencing gen_random_uuid(),
@@ -18,7 +21,7 @@ and the event log table in user's (source) database. In the case where the
 metadata database is separate from the source database, we need to create these
 functions separately. Note that both of these definitions have to be the same.
 */
-CREATE OR REPLACE FUNCTION hdb_catalog.gen_hasura_uuid() RETURNS uuid AS
+CREATE FUNCTION hdb_catalog.gen_hasura_uuid() RETURNS uuid AS
 -- We assume gen_random_uuid() is available in the search_path.
 -- This may not be true but we can't do much till https://github.com/hasura/graphql-engine/issues/3657
 'select gen_random_uuid()' LANGUAGE SQL;

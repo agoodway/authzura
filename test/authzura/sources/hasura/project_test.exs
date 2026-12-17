@@ -1,6 +1,8 @@
 defmodule Authzura.Sources.Hasura.ProjectTest do
   use ExUnit.Case, async: true
 
+  import Authzura.HasuraFixture, only: [put_file!: 3]
+
   alias Authzura.HasuraFixture
   alias Authzura.Sources.Hasura.Project
   alias Authzura.Sources.Hasura.Project.Error
@@ -15,13 +17,6 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
              do: {object, Path.basename(dir), dir}
 
   defp golden(dir), do: dir |> Path.join("want.golden.json") |> HasuraFixture.read_json!()
-
-  defp write!(dir, name, content) do
-    path = Path.join(dir, name)
-    File.mkdir_p!(Path.dirname(path))
-    File.write!(path, content)
-    path
-  end
 
   describe "ported CLI fixtures" do
     test "sources t1: include layout, both !include forms, directory names with spaces" do
@@ -49,61 +44,61 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
     @describetag :tmp_dir
 
     test "missing file means absent key", %{tmp_dir: dir} do
-      write!(dir, "version.yaml", "version: 3\n")
+      put_file!(dir, "version.yaml", "version: 3\n")
       assert Project.read(dir) == {:ok, %{"version" => 3}}
     end
 
     test "empty rest_endpoints list drops the key", %{tmp_dir: dir} do
-      write!(dir, "rest_endpoints.yaml", "[]\n")
+      put_file!(dir, "rest_endpoints.yaml", "[]\n")
       assert Project.read(dir) == {:ok, %{}}
     end
 
     test "empty metrics_config map drops the key", %{tmp_dir: dir} do
-      write!(dir, "metrics_config.yaml", "{}\n")
+      put_file!(dir, "metrics_config.yaml", "{}\n")
       assert Project.read(dir) == {:ok, %{}}
     end
 
     test "0-byte allow_list.yaml is an error", %{tmp_dir: dir} do
-      file = write!(dir, "allow_list.yaml", "")
+      file = put_file!(dir, "allow_list.yaml", "")
       assert {:error, %Error{kind: :empty_allowlist, file: ^file}} = Project.read(dir)
     end
 
     test "0-byte cron_triggers.yaml reads as []", %{tmp_dir: dir} do
-      write!(dir, "cron_triggers.yaml", "")
+      put_file!(dir, "cron_triggers.yaml", "")
       assert Project.read(dir) == {:ok, %{"cron_triggers" => []}}
     end
 
     test "comment-only inherited_roles.yaml reads as []", %{tmp_dir: dir} do
-      write!(dir, "inherited_roles.yaml", "# no inherited roles\n")
+      put_file!(dir, "inherited_roles.yaml", "# no inherited roles\n")
       assert Project.read(dir) == {:ok, %{"inherited_roles" => []}}
     end
 
     test "comment-only included tables.yaml reads like a blank one", %{tmp_dir: dir} do
-      write!(dir, "databases/databases.yaml", source_yaml(~s(!include "tables.yaml")))
-      write!(dir, "databases/tables.yaml", "")
+      put_file!(dir, "databases/databases.yaml", source_yaml(~s(!include "tables.yaml")))
+      put_file!(dir, "databases/tables.yaml", "")
       blank = Project.read(dir)
-      write!(dir, "databases/tables.yaml", "# tables live elsewhere\n")
+      put_file!(dir, "databases/tables.yaml", "# tables live elsewhere\n")
       assert {:ok, %{"sources" => [%{"tables" => nil}]}} = blank
       assert Project.read(dir) == blank
     end
 
     test "comment-only allow_list.yaml is an error", %{tmp_dir: dir} do
-      file = write!(dir, "allow_list.yaml", "# nothing allowed yet\n")
+      file = put_file!(dir, "allow_list.yaml", "# nothing allowed yet\n")
       assert {:error, %Error{kind: :empty_allowlist, file: ^file}} = Project.read(dir)
     end
 
     test "several YAML documents read the first", %{tmp_dir: dir} do
-      write!(dir, "network.yaml", "a: 1\n---\nb: 2\n")
+      put_file!(dir, "network.yaml", "a: 1\n---\nb: 2\n")
       assert Project.read(dir) == {:ok, %{"network" => %{"a" => 1}}}
     end
 
     test "a trailing document marker keeps the content", %{tmp_dir: dir} do
-      write!(dir, "network.yaml", "a: 1\n---\n")
+      put_file!(dir, "network.yaml", "a: 1\n---\n")
       assert Project.read(dir) == {:ok, %{"network" => %{"a" => 1}}}
     end
 
     test "invalid YAML is a parse error that never echoes file contents", %{tmp_dir: dir} do
-      file = write!(dir, "version.yaml", "secret: [unclosed\n")
+      file = put_file!(dir, "version.yaml", "secret: [unclosed\n")
       assert {:error, %Error{kind: :parse, file: ^file} = error} = Project.read(dir)
       refute Exception.message(error) =~ "secret"
     end
@@ -115,7 +110,7 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
     defp source_yaml(tables), do: "- name: default\n  kind: postgres\n  tables: #{tables}\n"
 
     test "missing include names both files", %{tmp_dir: dir} do
-      includer = write!(dir, "databases/databases.yaml", source_yaml(~s("!include nope.yaml")))
+      includer = put_file!(dir, "databases/databases.yaml", source_yaml(~s("!include nope.yaml")))
       missing = Path.join(dir, "databases/nope.yaml")
 
       assert {:error, %Error{kind: :missing_include, file: ^includer, detail: ^missing}} =
@@ -123,29 +118,29 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
     end
 
     test "include cycle is an error", %{tmp_dir: dir} do
-      write!(dir, "databases/databases.yaml", source_yaml(~s("!include a.yaml")))
-      write!(dir, "databases/a.yaml", "- !include \"b.yaml\"\n")
-      write!(dir, "databases/b.yaml", "- !include \"a.yaml\"\n")
+      put_file!(dir, "databases/databases.yaml", source_yaml(~s("!include a.yaml")))
+      put_file!(dir, "databases/a.yaml", "- !include \"b.yaml\"\n")
+      put_file!(dir, "databases/b.yaml", "- !include \"a.yaml\"\n")
       assert {:error, %Error{kind: :include_cycle}} = Project.read(dir)
     end
 
     test "non-.yaml include inlines raw text", %{tmp_dir: dir} do
-      write!(dir, "databases/databases.yaml", source_yaml(~s(["!include q.sql"])))
-      write!(dir, "databases/q.sql", "select 1;\n")
+      put_file!(dir, "databases/databases.yaml", source_yaml(~s(["!include q.sql"])))
+      put_file!(dir, "databases/q.sql", "select 1;\n")
       assert {:ok, %{"sources" => [%{"tables" => ["select 1;\n"]}]}} = Project.read(dir)
     end
 
     test "nested includes resolve against the included file's directory", %{tmp_dir: dir} do
-      write!(dir, "databases/databases.yaml", source_yaml(~s(!include "t/tables.yaml")))
-      write!(dir, "databases/t/tables.yaml", "- !include \"one.yaml\"\n")
-      write!(dir, "databases/t/one.yaml", "table: {name: one, schema: public}\n")
+      put_file!(dir, "databases/databases.yaml", source_yaml(~s(!include "t/tables.yaml")))
+      put_file!(dir, "databases/t/tables.yaml", "- !include \"one.yaml\"\n")
+      put_file!(dir, "databases/t/one.yaml", "table: {name: one, schema: public}\n")
 
       assert {:ok, %{"sources" => [%{"tables" => [%{"table" => %{"name" => "one"}}]}]}} =
                Project.read(dir)
     end
 
     test "includes resolve only under tables and functions", %{tmp_dir: dir} do
-      write!(
+      put_file!(
         dir,
         "databases/databases.yaml",
         "- name: default\n  kind: postgres\n  configuration:\n    note: \"!include x.yaml\"\n  tables: []\n"
@@ -160,15 +155,15 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
     @describetag :tmp_dir
 
     test "actions files refuse without skip_actions", %{tmp_dir: dir} do
-      file = write!(dir, "actions.graphql", "type Query { a: Int }\n")
+      file = put_file!(dir, "actions.graphql", "type Query { a: Int }\n")
       assert {:error, %Error{kind: :actions_present, file: ^file}} = Project.read(dir)
     end
 
     test "the error names each defined section", %{tmp_dir: dir} do
-      write!(dir, "actions.yaml", "actions:\n  - name: a\ncustom_types:\n  enums: []\n")
+      put_file!(dir, "actions.yaml", "actions:\n  - name: a\ncustom_types:\n  enums: []\n")
       assert {:error, %Error{kind: :actions_present, sections: ["actions"]}} = Project.read(dir)
 
-      write!(dir, "actions.yaml", "actions: []\ncustom_types:\n  enums:\n    - name: C\n")
+      put_file!(dir, "actions.yaml", "actions: []\ncustom_types:\n  enums:\n    - name: C\n")
 
       assert {:error, %Error{kind: :actions_present, sections: ["custom_types"]} = error} =
                Project.read(dir)
@@ -176,7 +171,7 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
       refute Exception.message(error) =~ "name: C"
       assert Exception.message(error) =~ "custom_types"
 
-      write!(
+      put_file!(
         dir,
         "actions.yaml",
         "actions:\n  - name: a\ncustom_types:\n  enums:\n    - name: C\n"
@@ -187,23 +182,31 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
     end
 
     test "an actions graphql file is the actions section", %{tmp_dir: dir} do
-      write!(dir, "actions.graphql", "type Query { a: Int }\n")
+      put_file!(dir, "actions.graphql", "type Query { a: Int }\n")
       assert {:error, %Error{kind: :actions_present, sections: ["actions"]}} = Project.read(dir)
     end
 
     test "skip_actions marks the document", %{tmp_dir: dir} do
-      write!(dir, "actions.yaml", "actions:\n  - name: a\ncustom_types: {}\n")
-      write!(dir, "version.yaml", "version: 3\n")
+      put_file!(dir, "actions.yaml", "actions:\n  - name: a\ncustom_types: {}\n")
+      put_file!(dir, "version.yaml", "version: 3\n")
 
       assert Project.read(dir, skip_actions: true) ==
                {:ok, %{"version" => 3, "__skipped_actions" => true}}
     end
 
-    test "empty actions files are neither refused nor marked", %{tmp_dir: dir} do
-      write!(dir, "actions.yaml", "actions: []\ncustom_types:\n  enums: []\n")
-      write!(dir, "actions.graphql", "")
+    test "empty actions files are neither refused nor marked without skip_actions", %{
+      tmp_dir: dir
+    } do
+      put_file!(dir, "actions.yaml", "actions: []\ncustom_types:\n  enums: []\n")
+      put_file!(dir, "actions.graphql", "")
       assert Project.read(dir) == {:ok, %{}}
-      assert Project.read(dir, skip_actions: true) == {:ok, %{}}
+      assert Project.read(dir, skip_actions: true) == {:ok, %{"__skipped_actions" => true}}
+    end
+
+    test "skip_actions marks the document when the directory has no actions files", %{
+      tmp_dir: dir
+    } do
+      assert Project.read(dir, skip_actions: true) == {:ok, %{"__skipped_actions" => true}}
     end
   end
 
@@ -220,7 +223,7 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
     @describetag :tmp_dir
 
     test "a block scalar containing !include stays byte-identical", %{tmp_dir: dir} do
-      write!(
+      put_file!(
         dir,
         "databases/databases.yaml",
         "- name: default\n  kind: postgres\n  configuration:\n    note: |\n      !include foo\n      b\n  tables: []\n"
@@ -231,24 +234,24 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
     end
 
     test "tag form with a space-containing path", %{tmp_dir: dir} do
-      write!(dir, "databases/databases.yaml", source_yaml(~s(!include "my dir/tables.yaml")))
-      write!(dir, "databases/my dir/tables.yaml", "- table: {name: one, schema: public}\n")
+      put_file!(dir, "databases/databases.yaml", source_yaml(~s(!include "my dir/tables.yaml")))
+      put_file!(dir, "databases/my dir/tables.yaml", "- table: {name: one, schema: public}\n")
 
       assert {:ok, %{"sources" => [%{"tables" => [%{"table" => %{"name" => "one"}}]}]}} =
                Project.read(dir)
     end
 
     test "tag form as a list item inside tables.yaml", %{tmp_dir: dir} do
-      write!(dir, "databases/databases.yaml", source_yaml(~s(!include "t/tables.yaml")))
+      put_file!(dir, "databases/databases.yaml", source_yaml(~s(!include "t/tables.yaml")))
 
-      write!(
+      put_file!(
         dir,
         "databases/t/tables.yaml",
         "- !include \"x.yaml\"\n- !include \"y.yaml\"  # c\n"
       )
 
-      write!(dir, "databases/t/x.yaml", "table: {name: x, schema: public}\n")
-      write!(dir, "databases/t/y.yaml", "table: {name: y, schema: public}\n")
+      put_file!(dir, "databases/t/x.yaml", "table: {name: x, schema: public}\n")
+      put_file!(dir, "databases/t/y.yaml", "table: {name: y, schema: public}\n")
 
       assert {:ok,
               %{
@@ -260,13 +263,13 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
     end
 
     test "a self-include is a cycle", %{tmp_dir: dir} do
-      write!(dir, "databases/databases.yaml", source_yaml(~s(!include "t.yaml")))
-      write!(dir, "databases/t.yaml", "- !include \"t.yaml\"\n")
+      put_file!(dir, "databases/databases.yaml", source_yaml(~s(!include "t.yaml")))
+      put_file!(dir, "databases/t.yaml", "- !include \"t.yaml\"\n")
       assert {:error, %Error{kind: :include_cycle}} = Project.read(dir)
     end
 
     test "a string starting with !include but no space is data", %{tmp_dir: dir} do
-      write!(dir, "databases/databases.yaml", source_yaml(~s(["!includeFoo"])))
+      put_file!(dir, "databases/databases.yaml", source_yaml(~s(["!includeFoo"])))
       assert {:ok, %{"sources" => [%{"tables" => ["!includeFoo"]}]}} = Project.read(dir)
     end
   end
@@ -275,7 +278,7 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
     @describetag :tmp_dir
 
     test "whitespace-only is an error", %{tmp_dir: dir} do
-      file = write!(dir, "allow_list.yaml", "\n")
+      file = put_file!(dir, "allow_list.yaml", "\n")
       assert {:error, %Error{kind: :empty_allowlist, file: ^file}} = Project.read(dir)
     end
   end
@@ -284,8 +287,8 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
     @describetag :tmp_dir
 
     defp read_tables(dir, tables_yaml) do
-      write!(dir, "databases/databases.yaml", source_yaml(~s(!include "tables.yaml")))
-      write!(dir, "databases/tables.yaml", tables_yaml)
+      put_file!(dir, "databases/databases.yaml", source_yaml(~s(!include "tables.yaml")))
+      put_file!(dir, "databases/tables.yaml", tables_yaml)
       assert {:ok, %{"sources" => [%{"tables" => tables}]}} = Project.read(dir)
       {tables, plain_value(tables_yaml)}
     end
@@ -299,8 +302,8 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
     end
 
     defp assert_anchor_refused(dir, tables_yaml) do
-      write!(dir, "databases/databases.yaml", source_yaml(~s(!include "tables.yaml")))
-      file = write!(dir, "databases/tables.yaml", tables_yaml)
+      put_file!(dir, "databases/databases.yaml", source_yaml(~s(!include "tables.yaml")))
+      file = put_file!(dir, "databases/tables.yaml", tables_yaml)
 
       assert {:error,
               %Error{kind: :parse, file: ^file, detail: "anchor placement not supported"} =
@@ -465,10 +468,10 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
     @merge_detail "merge keys (<<) are not supported"
 
     test "a merge key in an included tables file is refused", %{tmp_dir: dir} do
-      write!(dir, "databases/databases.yaml", source_yaml(~s(!include "tables.yaml")))
+      put_file!(dir, "databases/databases.yaml", source_yaml(~s(!include "tables.yaml")))
 
       file =
-        write!(
+        put_file!(
           dir,
           "databases/tables.yaml",
           "- table: &t {name: a, schema: public}\n- table:\n    <<: *t\n"
@@ -481,10 +484,10 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
     end
 
     test "an anchored merge key in an included tables file is refused", %{tmp_dir: dir} do
-      write!(dir, "databases/databases.yaml", source_yaml(~s(!include "tables.yaml")))
+      put_file!(dir, "databases/databases.yaml", source_yaml(~s(!include "tables.yaml")))
 
       file =
-        write!(
+        put_file!(
           dir,
           "databases/tables.yaml",
           "- table: &t {name: a, schema: public}\n- table:\n    &z <<: *t\n"
@@ -495,21 +498,21 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
     end
 
     test "a merge key in a top-level object file is refused", %{tmp_dir: dir} do
-      file = write!(dir, "network.yaml", "base: &b {x: 1}\ntls:\n  <<: *b\n")
+      file = put_file!(dir, "network.yaml", "base: &b {x: 1}\ntls:\n  <<: *b\n")
 
       assert {:error, %Error{kind: :parse, file: ^file, detail: @merge_detail}} =
                Project.read(dir)
     end
 
     test "a flow-mapping merge key is refused", %{tmp_dir: dir} do
-      file = write!(dir, "network.yaml", "a: &b {x: 1}\nc: {<<: *b}\n")
+      file = put_file!(dir, "network.yaml", "a: &b {x: 1}\nc: {<<: *b}\n")
 
       assert {:error, %Error{kind: :parse, file: ^file, detail: @merge_detail}} =
                Project.read(dir)
     end
 
     test "a << value is data", %{tmp_dir: dir} do
-      write!(dir, "network.yaml", "k: <<\nj: [<<]\n")
+      put_file!(dir, "network.yaml", "k: <<\nj: [<<]\n")
       assert {:ok, %{"network" => %{"k" => "<<", "j" => ["<<"]}}} = Project.read(dir)
     end
 
@@ -520,7 +523,7 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
           {"quoted << in a permission filter", "filter: {\"<<\": 1}\n"}
         ] do
       test "a key starting with << is refused: #{label}", %{tmp_dir: dir} do
-        file = write!(dir, "network.yaml", unquote(yaml))
+        file = put_file!(dir, "network.yaml", unquote(yaml))
 
         assert {:error,
                 %Error{
@@ -542,7 +545,7 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
           {"block sequence", "!include\n    - a.yaml"}
         ] do
       test "is a parse error: #{label}", %{tmp_dir: dir} do
-        file = write!(dir, "databases/databases.yaml", source_yaml(unquote(tables)))
+        file = put_file!(dir, "databases/databases.yaml", source_yaml(unquote(tables)))
 
         assert {:error, %Error{kind: :parse, file: ^file, detail: "!include must tag a scalar"}} =
                  Project.read(dir)
@@ -555,7 +558,7 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
 
     for name <- ["actions.graphql", "actions.yaml"] do
       test "an unreadable #{name} is an error, with or without skip_actions", %{tmp_dir: dir} do
-        file = write!(dir, unquote(name), "type Query { a: Int }\n")
+        file = put_file!(dir, unquote(name), "type Query { a: Int }\n")
         File.chmod!(file, 0o000)
         on_exit(fn -> File.chmod(file, 0o644) end)
 
@@ -570,7 +573,7 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
     end
 
     test "a malformed later document refuses the file", %{tmp_dir: dir} do
-      file = write!(dir, "network.yaml", "a: 1\n---\nb: [unclosed\n")
+      file = put_file!(dir, "network.yaml", "a: 1\n---\nb: [unclosed\n")
       assert {:error, %Error{kind: :parse, file: ^file}} = Project.read(dir)
     end
   end
@@ -579,7 +582,9 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
     @describetag :tmp_dir
 
     test "a databases.yaml that includes itself is a cycle", %{tmp_dir: dir} do
-      file = write!(dir, "databases/databases.yaml", source_yaml(~s(!include "databases.yaml")))
+      file =
+        put_file!(dir, "databases/databases.yaml", source_yaml(~s(!include "databases.yaml")))
+
       expanded = Path.expand(file)
       assert {:error, %Error{kind: :include_cycle, detail: ^expanded}} = Project.read(dir)
     end
@@ -599,12 +604,12 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
 
     setup %{tmp_dir: dir} do
       root = Path.join(dir, "meta")
-      secret = write!(dir, "secret.env", "TOKEN=hunter2\n")
+      secret = put_file!(dir, "secret.env", "TOKEN=hunter2\n")
       %{root: root, secret: secret}
     end
 
     defp comment_include(root, relative) do
-      write!(
+      put_file!(
         root,
         "databases/databases.yaml",
         source_yaml(~s([{table: {name: t, schema: public}, comment: "!include #{relative}"}]))
@@ -639,7 +644,7 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
 
     test "a symlink pointing inside the directory is followed", %{root: root} do
       comment_include(root, "link.sql")
-      write!(root, "shared/q.sql", "select 1;\n")
+      put_file!(root, "shared/q.sql", "select 1;\n")
       File.ln_s!("../shared/q.sql", Path.join(root, "databases/link.sql"))
 
       assert {:ok, %{"sources" => [%{"tables" => [%{"comment" => "select 1;\n"}]}]}} =
@@ -659,7 +664,7 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
 
     test "a file over the size limit is refused before it is read", %{root: root} do
       comment_include(root, "big.sql")
-      big = write!(root, "databases/big.sql", String.duplicate("x", 4096))
+      big = put_file!(root, "databases/big.sql", String.duplicate("x", 4096))
 
       assert {:error, %Error{kind: :file_too_large, file: ^big}} =
                Project.read(root, limits: [file_bytes: 1024])
@@ -679,7 +684,7 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
     end
 
     test "an alias bomb is refused quickly", %{tmp_dir: dir} do
-      file = write!(dir, "network.yaml", alias_bomb(5))
+      file = put_file!(dir, "network.yaml", alias_bomb(5))
       {micros, result} = :timer.tc(fn -> Project.read(dir) end)
 
       assert {:error,
@@ -695,17 +700,17 @@ defmodule Authzura.Sources.Hasura.ProjectTest do
 
     # l0.yaml includes l1.yaml twice, l1.yaml includes l2.yaml twice, and so on.
     defp diamond!(root, levels) do
-      write!(root, "databases/databases.yaml", source_yaml(~s(!include "l0.yaml")))
+      put_file!(root, "databases/databases.yaml", source_yaml(~s(!include "l0.yaml")))
 
       for n <- 0..(levels - 1) do
-        write!(
+        put_file!(
           root,
           "databases/l#{n}.yaml",
           "- !include l#{n + 1}.yaml\n- !include l#{n + 1}.yaml\n"
         )
       end
 
-      write!(root, "databases/l#{levels}.yaml", "x\n")
+      put_file!(root, "databases/l#{levels}.yaml", "x\n")
 
       root
       |> Path.join("**/*.yaml")

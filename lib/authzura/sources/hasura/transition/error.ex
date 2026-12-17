@@ -4,7 +4,8 @@ defmodule Authzura.Sources.Hasura.Transition.Error do
 
   `:kind` is one of:
 
-    * `:mismatch` - the stored value at `:address` is not the step's `from`
+    * `:mismatch` - the stored value at `:address` is not the step's `from`,
+      or the object there, or one it sits under, is stored more than once
     * `:has_dependents` - a drop would leave permissions, relationships,
       tables or functions behind
     * `:missing_parent` - the table, function or source the address sits

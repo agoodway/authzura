@@ -4,123 +4,158 @@
 [![Hex Docs](https://img.shields.io/badge/hex-docs-blue.svg)](https://hexdocs.pm/authzura)
 [![License](https://img.shields.io/hexpm/l/authzura.svg)](https://github.com/agoodway/authzura/blob/main/LICENSE)
 
-> Enforce PostgreSQL permissions on Ecto queries.
+> Database-first role-based access control for Ecto and PostgreSQL.
 
-Authzura applies row filters, column lists, limits, root fields and
-relationship permissions to Ecto reads. It also compiles write scopes.
-Anything it cannot enforce is denied.
+Authzura stores roles and permissions in PostgreSQL and enforces them on Ecto
+queries. Each role defines the rows and columns it can read or write, per table
+and operation. Access is denied by default, and any rule that cannot be enforced
+is refused rather than ignored.
 
-The default Hasura v2 source reads existing metadata from `hdb_catalog`
-and adds no schema. The [native source](docs/guides/native.md) installs
-the `authzura` schema for system policy, tenant-defined roles, per-request
-role assignments and audit history.
+- **Row and column permissions** for reads, inserts, updates and deletes.
+- **Permissions as migrations**: reviewed, versioned and reversible.
+- **Tenant roles**: tenants can define their own roles, which can only narrow
+  the system roles.
+- **Role assignments** per user and tenant, with expiry and an audit trail.
+- **Safe request input**: filters and sorting from a request cannot reach hidden
+  rows or columns.
+- **Hasura adapter**: enforces existing Hasura v2 permissions.
 
 ## Installation
 
-Add `authzura` to your dependencies in `mix.exs`:
+Authzura needs Elixir 1.19 or later and PostgreSQL 18.
 
 ```elixir
 def deps do
   [
-    {:authzura, "~> 0.1"},
-    # Only for Authzura.JWT
-    {:jose, "~> 1.11"}
+    {:authzura, "~> 0.1"}
   ]
 end
 ```
 
-Then fetch dependencies:
+Install its tables with a migration:
 
-```bash
-mix deps.get
+```elixir
+defmodule MyApp.Repo.Migrations.InstallAuthzura do
+  use Ecto.Migration
+
+  def up, do: Authzura.Native.Schema.up(version: 1)
+  def down, do: Authzura.Native.Schema.down(version: 0)
+end
 ```
 
-## Quick Start
+## Quick start
 
-### 1. Add an instance after the repo it reads through
+### 1. Define a role
+
+The `reader` role may read three columns of the articles in its own
+organization:
+
+```elixir
+defmodule MyApp.Repo.Migrations.AddReaderRole do
+  use Ecto.Migration
+  use Authzura.Native.Migration
+
+  def change do
+    transition([
+      {{:role, "reader"},
+       from: :absent, to: %{"id" => "cb0454f0-b938-49e5-ac69-70227d3a313f"}},
+      {{:tracked_table, "public.articles"}, from: :absent, to: %{}},
+      {{:permission, "reader", "public.articles", :select},
+       from: :absent,
+       to: %{
+         "columns" => ["id", "title", "status"],
+         "filter" => %{
+           "v" => 1,
+           "where" => %{"org_id" => %{"eq" => %{"session" => "org-id"}}}
+         }
+       }}
+    ])
+  end
+end
+```
+
+### 2. Start Authzura after your repo
 
 ```elixir
 children = [
   MyApp.Repo,
-  {Authzura,
-   [name: MyApp.Authz, repo: MyApp.Repo] ++ Application.get_env(:my_app, MyApp.Authz, [])}
+  {Authzura, name: MyApp.Authz, repo: MyApp.Repo}
 ]
 ```
 
-### 2. Build a session from values your code already authenticated
+### 3. Give a user the role
+
+```elixir
+{:ok, _} =
+  Authzura.Assignments.grant(MyApp.Authz,
+    tenant: "org-1",
+    subject: {"user", "42"},
+    role: "cb0454f0-b938-49e5-ac69-70227d3a313f",
+    actor: "admin-7"
+  )
+```
+
+### 4. Read as that user
+
+Build a session for each request, from values your code has already verified:
 
 ```elixir
 {:ok, session} =
-  Authzura.Session.new(
-    %{"x-hasura-user-id" => "42", "x-hasura-org-id" => "1"},
-    allowed_roles: ["user", "editor"],
-    default_role: "user"
+  Authzura.Assignments.session(MyApp.Authz,
+    tenant: "org-1",
+    subject: {"user", "42"},
+    vars: %{"x-authzura-org-id" => "1"}
   )
+
+{:ok, articles} = Authzura.all(MyApp.Article, session, instance: MyApp.Authz)
 ```
 
-### 3. Scope a query and run it
+Pass filters and sorting from a request through `all_input/4`:
 
 ```elixir
-import Ecto.Query
+request = %{"columns" => ["id", "title"], "filter" => %{"status" => %{"eq" => "draft"}}}
 
-alias MyApp.Article
-
-{:ok, query} =
-  Article
-  |> where([a], a.status == "draft")
-  |> Authzura.scope(session, instance: MyApp.Authz)
-
-rows = MyApp.Repo.all(query)
+{:ok, drafts} =
+  Authzura.all_input(MyApp.Article, session, request, instance: MyApp.Authz)
 ```
 
-Scoping must be the last step. Prefer `all/3` and `one/3`, which run the read
-for you and can preload Hasura relationships:
+To run the query yourself, use `Authzura.scope/3` as the last step before your
+`Repo` call. `Authzura.write_scope/4` does the same job for writes.
 
-```elixir
-alias MyApp.Article
+## Hasura compatibility
 
-{:ok, articles} =
-  Authzura.all(Article, session,
-    instance: MyApp.Authz,
-    columns: [:id, :title],
-    preload: [:author, comments: [columns: [:id, :body]]]
-  )
-```
-
-### 4. Untrusted input goes through the input functions
-
-```elixir
-alias MyApp.Article
-
-request = %{"columns" => ["id", "title"], "filter" => %{"status" => %{"_eq" => "draft"}}}
-
-{:ok, input_rows} = Authzura.all_input(Article, session, request, instance: MyApp.Authz)
-```
-
-## Applying metadata
-
-`mix authzura.metadata.apply` writes a Hasura v2 metadata directory into
-`hdb_catalog` without a Hasura server; it needs `{:yaml_elixir, "~> 2.12"}`.
-
-```bash
-mix authzura.metadata.apply --repo MyApp.Repo --dir hasura/metadata --dry-run
-```
-
-See [Applying metadata](docs/guides/metadata-apply.md) for flags, output,
-privileges and releases.
+The Hasura adapter enforces existing Hasura v2 permissions, with or without a
+running Hasura server. See
+[Hasura compatibility](docs/guides/hasura.md).
 
 ## Documentation
 
-- [Configuration](docs/guides/configuration.md): options, polling and freshness, reload, status, split repos, telemetry
-- [Querying](docs/guides/querying.md): sessions and JWT, `all`, `one` and `scope`, untrusted input, preloads, errors
-- [Security](docs/guides/security.md): deny by default, unsupported features, side channels, input limits, Hasura compatibility
-- [Compatibility](docs/guides/compatibility.md): property, differential and benchmark evidence against Hasura
-- [Metadata migrations](docs/guides/metadata-migrations.md): edit stored Hasura metadata from Ecto migrations, with exact rollback
-- [`mix authzura.check`](https://hexdocs.pm/authzura/Mix.Tasks.Authzura.Check.html): validate your metadata in CI
-- [HexDocs](https://hexdocs.pm/authzura) for the API reference
+- [Native permissions](docs/guides/native.md): roles, filters, tenant roles, assignments and audit
+- [Querying](docs/guides/querying.md): sessions and JWT, reads, request input, preloads and errors
+- [Configuration](docs/guides/configuration.md): options, freshness, reloading and telemetry
+- [Security](docs/guides/security.md): what is denied, database privileges and side channels
+- [Hasura compatibility](docs/guides/hasura.md): use or take over Hasura permissions, with
+  [evidence](docs/guides/compatibility.md)
+- [API reference](https://hexdocs.pm/authzura)
 
 For PostgREST-style APIs, see [PgRest](https://github.com/agoodway/pgrest),
 from the same author.
+
+## AI agents
+
+The `authzura` skill in the
+[GoodSkills](https://github.com/agoodway/GoodSkills/tree/main/skills/authzura)
+repository teaches an AI agent how to set up Authzura, change permissions with
+migrations, move off Hasura and manage native roles and assignments. Install it
+in the current project, or globally with `-g`:
+
+```bash
+npx skills add agoodway/GoodSkills --skill authzura
+npx skills add agoodway/GoodSkills --skill authzura -g
+```
+
+`usage-rules.md` ships in the Hex package. It holds the rules that always apply
+and points agents to the skill.
 
 ## Development
 
@@ -133,6 +168,14 @@ mix quality
 The test database is built from `priv/test_migrations` by `mix test`.
 Every Elixir example in this README and
 the guides is run by `test/readme_examples_test.exs`.
+
+SQL for the stored permission tables lives only in their data modules
+(`sources/hasura/catalog`, `native/policy`, `native/user_roles`, `native/audit`
+and `native/schema`). `test/authzura/data_layer_test.exs` fails when it appears
+anywhere else.
+
+When public behavior changes, update the guide, `usage-rules.md`,
+`CHANGELOG.md` and the `authzura` skill in GoodSkills.
 
 The PgRest examples run by default using the pinned GitHub test dependency;
 see [Using with PgRest](docs/guides/querying.md#using-with-pgrest).

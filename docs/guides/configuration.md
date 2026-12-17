@@ -19,16 +19,18 @@ children = [
 
 `:name` defaults to `Authzura`, which is also the default `instance:` of
 every call. `:repo` is the data repo: introspection and `all`/`one` run
-through it. The metadata is read through it too, unless the source names its
+through it. The permissions are read through it too, unless the source names its
 own repo.
 
 ## Permission source
 
-Omit `:source` for Hasura. For [native permissions](native.md), use
-`source: {Authzura.Sources.Native, []}`. Native instances default to
-`assignments: :table` and require finite `max_staleness` outside test builds.
-Use `assignments: :claims` when the host supplies the role. The default
-`tenant_session_variables` allowlist is empty.
+By default an instance reads [native permissions](native.md) from the
+`authzura` schema. For [Hasura metadata](hasura.md), pass
+`source: {Authzura.Sources.Hasura, []}`.
+
+Native instances default to `assignments: :table` and require a finite
+`max_staleness` outside test builds. Use `assignments: :claims` when the host
+supplies the role. The default `tenant_session_variables` allowlist is empty.
 
 A native poll checks the system counter, digest and table fingerprint, then
 checks cached tenant versions in one query. Each operation pins its policy.

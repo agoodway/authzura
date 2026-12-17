@@ -5,6 +5,7 @@ defmodule Authzura.Sources.Hasura.NormalizeTest do
   alias Authzura.HasuraFixture
   alias Authzura.Sources.Hasura.{Normalize, Project}
   alias Authzura.Sources.Hasura.Normalize.Error
+  alias Authzura.Sources.Hasura.Normalize.Permission
 
   @supported Path.expand("../../../fixtures/metadata/supported", __DIR__)
   @cli_sources Path.expand("../../../fixtures/hasura_cli/sources/t1/metadata", __DIR__)
@@ -933,6 +934,349 @@ defmodule Authzura.Sources.Hasura.NormalizeTest do
     end
   end
 
+  describe "keys no parser reads" do
+    @select %{"columns" => ["id"], "filter" => %{}}
+
+    defp with_select(permission),
+      do:
+        with_tables([
+          %{
+            "table" => "t",
+            "select_permissions" => [%{"role" => "user", "permission" => permission}]
+          }
+        ])
+
+    for {place, key} <- [
+          {"a select permission", "chekc"},
+          {"a select permission", "limt"},
+          {"a select permission", "backend_onyl"}
+        ] do
+      test "#{key} in #{place} refuses, naming the place and not the key" do
+        error = error!(with_select(Map.put(@select, unquote(key), "marker_value")))
+
+        assert error.kind == :invalid
+
+        assert error.path == [
+                 "sources",
+                 "default",
+                 "tables",
+                 "public.t",
+                 "select_permissions",
+                 "user",
+                 "permission"
+               ]
+
+        refute Exception.message(error) =~ unquote(key)
+        refute Exception.message(error) =~ "marker_value"
+      end
+    end
+
+    test "an atom key refuses, in a permission and in a filter" do
+      error = error!(with_select(Map.put(@select, :query_root_fields, [])))
+
+      assert error.path == [
+               "sources",
+               "default",
+               "tables",
+               "public.t",
+               "select_permissions",
+               "user",
+               "permission"
+             ]
+
+      error = error!(with_select(%{@select | "filter" => %{"id" => %{_eq: 1}}}))
+
+      assert error.path == [
+               "sources",
+               "default",
+               "tables",
+               "public.t",
+               "select_permissions",
+               "user",
+               "permission",
+               "filter",
+               "id"
+             ]
+
+      assert Exception.message(error) =~ "keys must be strings"
+    end
+
+    test "refuses an unknown key in a relationship, a computed field, a configuration and a function" do
+      relationship = %{
+        "name" => "r",
+        "using" => %{"foreign_key_constraint_on" => "r_id"},
+        "usng" => 1
+      }
+
+      for {entry, label} <- [
+            {%{"table" => "t", "object_relationships" => [relationship]},
+             "object_relationships.r"},
+            {%{"table" => "t", "configuration" => %{"custom_nam" => "x"}}, "configuration"},
+            {%{
+               "table" => "t",
+               "computed_fields" => [
+                 %{"name" => "c", "definition" => %{"function" => "f", "tabel" => "t"}}
+               ]
+             }, "computed_fields.c"}
+          ] do
+        error = error!(with_tables([entry]))
+        assert Enum.join(error.path, ".") =~ "tables.public.t.#{label}"
+      end
+
+      function = %{"function" => "f", "permissions" => [%{"role" => "user", "rol" => 1}]}
+      error = error!(doc(%{"sources" => [source(%{"functions" => [function]})]}))
+      assert error.path == ["sources", "default", "functions", "public.f", "permissions", "0"]
+    end
+
+    test "refuses an unknown key in a source, its customization, its connection and the document" do
+      for {changed, path} <- [
+            {source(%{"tabels" => []}), ["sources", "default"]},
+            {source(%{"customization" => %{"root_field" => %{}}}),
+             ["sources", "default", "customization"]},
+            {source(%{"configuration" => %{"connection_info" => @conn, "pool" => 1}}),
+             ["sources", "default", "configuration"]},
+            {source(%{
+               "configuration" => %{"connection_info" => Map.put(@conn, "pool_setings", %{})}
+             }), ["sources", "default", "configuration", "connection_info"]}
+          ] do
+        assert error!(doc(%{"sources" => [changed]})).path == path
+      end
+
+      assert error!(doc(%{"inherited_role" => []})).path == []
+
+      assert error!(
+               doc(%{
+                 "inherited_roles" => [%{"role_name" => "a", "role_set" => ["b"], "roles" => []}]
+               })
+             ).path == ["inherited_roles"]
+    end
+
+    test "refuses an unknown key in a credential object and a certificate variable" do
+      info = fn extra -> %{"connection_info" => Map.merge(@conn, extra)} end
+
+      for {extra, label} <- [
+            {%{"database_url" => %{"from_env" => "URL", "from_envv" => "x"}}, "database_url"},
+            {%{
+               "database_url" => %{
+                 "connection_parameters" => %{
+                   "host" => "h",
+                   "username" => "u",
+                   "port" => 1,
+                   "database" => "d",
+                   "passwrd" => "x"
+                 }
+               }
+             }, "connection_parameters"},
+            {%{
+               "ssl_configuration" => %{
+                 "sslmode" => "require",
+                 "sslcert" => %{"from_env" => "C", "from_envv" => "x"}
+               }
+             }, "a certificate"}
+          ] do
+        error = error!(doc(%{"sources" => [source(%{"configuration" => info.(extra)})]}))
+        assert error.path == ["sources", "default", "configuration", "connection_info"], label
+        refute Exception.message(error) =~ "passwrd"
+      end
+    end
+
+    test "refuses an unknown key in a custom root field object" do
+      entry = %{
+        "table" => "t",
+        "configuration" => %{
+          "custom_root_fields" => %{"select" => %{"name" => "t_all", "commnt" => "x"}}
+        }
+      }
+
+      error = error!(with_tables([entry]))
+      assert Enum.join(error.path, ".") =~ "tables.public.t.configuration"
+      refute Exception.message(error) =~ "commnt"
+    end
+
+    test "every key the permission key table lists is read by a parser" do
+      http = %{
+        "type" => "http",
+        "definition" => %{"url" => "http://v", "headers" => [], "timeout" => 5}
+      }
+
+      values = %{
+        "columns" => ["id"],
+        "filter" => %{"id" => %{"_eq" => 1}},
+        "check" => %{"id" => %{"_eq" => 1}},
+        "set" => %{"id" => 1},
+        "limit" => 5,
+        "allow_aggregations" => true,
+        "computed_fields" => ["c"],
+        "query_root_fields" => ["select"],
+        "subscription_root_fields" => ["select"],
+        "backend_only" => true,
+        "validate_input" => http
+      }
+
+      for {operation, keys} <- Permission.keys() do
+        permission = Map.new(keys, &{&1, Map.fetch!(values, &1)})
+        kind = Atom.to_string(operation) <> "_permissions"
+        entry = %{"table" => "t", kind => [%{"role" => "user", "permission" => permission}]}
+
+        assert %{^kind => [%{"permission" => read}]} = table!(entry)
+        assert Map.keys(read) |> Enum.sort() == Enum.sort(keys), kind
+      end
+    end
+
+    test "accepts every key Hasura defines for these objects" do
+      table = %{
+        "table" => %{"schema" => "public", "name" => "t"},
+        "is_enum" => false,
+        "configuration" => %{
+          "custom_root_fields" => %{"select" => "t_all"},
+          "custom_column_names" => %{"id" => "ident"},
+          "column_config" => %{"id" => %{"custom_name" => "ident", "comment" => "c"}},
+          "custom_name" => "T",
+          "comment" => "c"
+        },
+        "object_relationships" => [
+          %{"name" => "o", "comment" => "c", "using" => %{"foreign_key_constraint_on" => "o_id"}},
+          %{
+            "name" => "m",
+            "using" => %{
+              "manual_configuration" => %{
+                "remote_table" => "u",
+                "column_mapping" => %{"id" => "id"},
+                "insertion_order" => "before_parent"
+              }
+            }
+          }
+        ],
+        "array_relationships" => [
+          %{
+            "name" => "a",
+            "using" => %{
+              "foreign_key_constraint_on" => %{"table" => "u", "columns" => ["t_id"]}
+            }
+          }
+        ],
+        "computed_fields" => [
+          %{
+            "name" => "c",
+            "comment" => "c",
+            "definition" => %{
+              "function" => "f",
+              "table_argument" => "t",
+              "session_argument" => "s"
+            }
+          }
+        ],
+        "insert_permissions" => [
+          %{
+            "role" => "r",
+            "comment" => "c",
+            "permission" => %{
+              "check" => %{
+                "_exists" => %{
+                  "_table" => %{"schema" => "public", "name" => "u"},
+                  "_where" => %{}
+                }
+              },
+              "set" => %{"a" => "b"},
+              "columns" => "*",
+              "backend_only" => true,
+              "validate_input" => %{
+                "type" => "http",
+                "definition" => %{
+                  "url" => "u",
+                  "headers" => [
+                    %{"name" => "n", "value" => "v"},
+                    %{"name" => "n", "value_from_env" => "E"}
+                  ],
+                  "timeout" => 1,
+                  "forward_client_headers" => true
+                }
+              }
+            }
+          }
+        ],
+        "select_permissions" => [
+          %{
+            "role" => "r",
+            "permission" => %{
+              "columns" => ["id"],
+              "filter" => %{},
+              "limit" => 1,
+              "allow_aggregations" => true,
+              "computed_fields" => ["c"],
+              "query_root_fields" => ["select"],
+              "subscription_root_fields" => ["select"]
+            }
+          }
+        ],
+        "update_permissions" => [
+          %{
+            "role" => "r",
+            "permission" => %{
+              "columns" => ["id"],
+              "filter" => %{},
+              "check" => %{},
+              "set" => %{},
+              "backend_only" => false
+            }
+          }
+        ],
+        "delete_permissions" => [
+          %{"role" => "r", "permission" => %{"filter" => %{}, "backend_only" => false}}
+        ]
+      }
+
+      function = %{
+        "function" => "f",
+        "comment" => "c",
+        "configuration" => %{
+          "session_argument" => "s",
+          "exposed_as" => "query",
+          "custom_name" => "F",
+          "custom_root_fields" => %{"function" => "F", "function_aggregate" => "FA"}
+        },
+        "permissions" => [%{"role" => "r"}]
+      }
+
+      source =
+        source(%{
+          "tables" => [table],
+          "functions" => [function],
+          "customization" => %{
+            "root_fields" => %{"namespace" => "n", "prefix" => "p", "suffix" => "s"},
+            "type_names" => %{"prefix" => "p", "suffix" => "s"},
+            "naming_convention" => "hasura-default"
+          },
+          "configuration" => %{
+            "connection_info" => %{
+              "database_url" => @url,
+              "use_prepared_statements" => true,
+              "isolation_level" => "read-committed",
+              "pool_settings" => %{
+                "max_connections" => 1,
+                "total_max_connections" => 1,
+                "idle_timeout" => 1,
+                "retries" => 1,
+                "pool_timeout" => 1,
+                "connection_lifetime" => 1
+              },
+              "ssl_configuration" => %{"sslmode" => "require", "sslcert" => %{"from_env" => "E"}}
+            },
+            "extensions_schema" => "ext",
+            "connection_template" => %{"version" => 1, "template" => "t"}
+          }
+        })
+
+      document =
+        doc(%{
+          "sources" => [source],
+          "inherited_roles" => [%{"role_name" => "x", "role_set" => ["r"]}]
+        })
+
+      assert :ok = Normalize.known_keys(document, :candidate)
+    end
+  end
+
   # Shuffles every list whose order the engine does not keep.
   defp shuffle(doc, seed) do
     :rand.seed(:exsss, {seed, seed, seed})
@@ -954,5 +1298,90 @@ defmodule Authzura.Sources.Hasura.NormalizeTest do
     ~w(object_relationships array_relationships computed_fields insert_permissions select_permissions
        update_permissions delete_permissions)
     |> Enum.reduce(table, fn key, acc -> Map.update(acc, key, [], &Enum.shuffle/1) end)
+  end
+
+  describe "an object name with a key it does not read" do
+    defp typo, do: %{"name" => "users", "shcema" => "audit"}
+
+    defp typo_tables do
+      [
+        {"a table", [%{"table" => typo()}]},
+        {"a manual relationship's remote_table",
+         [
+           %{
+             "table" => "t",
+             "object_relationships" => [
+               %{
+                 "name" => "r",
+                 "using" => %{
+                   "manual_configuration" => %{
+                     "remote_table" => typo(),
+                     "column_mapping" => %{"a" => "b"}
+                   }
+                 }
+               }
+             ]
+           }
+         ]},
+        {"a foreign key's table",
+         [
+           %{
+             "table" => "t",
+             "array_relationships" => [
+               %{
+                 "name" => "r",
+                 "using" => %{
+                   "foreign_key_constraint_on" => %{"table" => typo(), "column" => "c"}
+                 }
+               }
+             ]
+           }
+         ]},
+        {"a computed field's function",
+         [
+           %{
+             "table" => "t",
+             "computed_fields" => [%{"name" => "c", "definition" => %{"function" => typo()}}]
+           }
+         ]},
+        {"an _exists table",
+         [
+           %{
+             "table" => "t",
+             "select_permissions" => [
+               %{
+                 "role" => "user",
+                 "permission" => %{
+                   "columns" => ["id"],
+                   "filter" => %{"_exists" => %{"_table" => typo(), "_where" => %{}}}
+                 }
+               }
+             ]
+           }
+         ]}
+      ]
+    end
+
+    test "every place refuses, naming the place and not the key" do
+      for {place, tables} <- typo_tables() do
+        error = error!(with_tables(tables))
+        assert error.kind == :invalid, place
+        assert error.path != [], place
+        refute Exception.message(error) =~ "shcema", place
+        refute Exception.message(error) =~ "audit", place
+      end
+    end
+
+    test "a function refuses" do
+      function = %{"function" => typo()}
+      error = error!(doc(%{"sources" => [source(%{"functions" => [function]})]}))
+      assert error.kind == :invalid
+      refute Exception.message(error) =~ "shcema"
+    end
+
+    test "schema and name alone still read" do
+      assert [%{"table" => %{"schema" => "audit", "name" => "users"}}] =
+               tables!([%{"table" => %{"schema" => "audit", "name" => "users"}}])
+    end
   end
 end

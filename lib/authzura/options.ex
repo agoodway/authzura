@@ -8,7 +8,7 @@ defmodule Authzura.Options do
 
   alias Authzura.Adapters.Postgres
   alias Authzura.FilterRules
-  alias Authzura.Sources.{Hasura, Native}
+  alias Authzura.Sources.Native
 
   @instance NimbleOptions.new!(
               name: [
@@ -23,14 +23,14 @@ defmodule Authzura.Options do
               ],
               source: [
                 type: {:tuple, [:atom, :keyword_list]},
-                default: {Hasura, []},
+                default: {Native, []},
                 doc:
-                  "The `Authzura.Source` and its options. The source's `:repo` defaults to the instance `:repo`."
+                  "The `Authzura.Source` and its options. Pass `{Authzura.Sources.Hasura, []}` to enforce Hasura metadata. The source's `:repo` defaults to the instance `:repo`."
               ],
               assignments: [
                 type: {:in, [:table, :claims]},
                 doc:
-                  "Resolve roles from native assignments (`:table`, the native default) or verified claims (`:claims`, the Hasura default)."
+                  "Resolve roles from stored assignments (`:table`, the default) or verified claims (`:claims`, the default for any other source)."
               ],
               tenant_session_variables: [
                 type: {:list, :string},

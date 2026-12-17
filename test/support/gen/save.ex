@@ -22,7 +22,6 @@ defmodule Authzura.Gen.Save do
   alias Authzura.{Gen, Util}
   alias Authzura.Gen.Catalog
   alias Authzura.Parity.Read
-  alias Jason.OrderedObject
 
   @dir "test/parity/cases/random"
 
@@ -90,16 +89,10 @@ defmodule Authzura.Gen.Save do
       "tags" => encode(tags)
     }
 
-    File.write!(path, Jason.encode!(sorted(body), pretty: true) <> "\n")
+    File.write!(path, Jason.encode!(Util.sort_keys(body), pretty: true) <> "\n")
   end
 
-  defp canonical(term), do: term |> sorted() |> Jason.encode!()
-
-  defp sorted(%{} = map),
-    do: map |> Enum.sort() |> Enum.map(fn {k, v} -> {k, sorted(v)} end) |> OrderedObject.new()
-
-  defp sorted(list) when is_list(list), do: Enum.map(list, &sorted/1)
-  defp sorted(term), do: term
+  defp canonical(term), do: term |> Util.sort_keys() |> Jason.encode!()
 
   # Encoding.
 

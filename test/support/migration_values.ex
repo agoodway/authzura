@@ -16,6 +16,18 @@ defmodule Authzura.MigrationValues do
     document
   end
 
+  @doc "`stored/0` with a key no parser reads in the `user` select permission of articles."
+  @spec stored_with_unknown_key() :: map()
+  def stored_with_unknown_key do
+    address = {:permission, "default", @articles, :select, "user"}
+    value = put_in(at(address), ["permission", "chekc"], %{})
+
+    {:ok, document} =
+      Transition.apply_steps(stored(), [{address, from: at(address), to: value}], :up)
+
+    document
+  end
+
   defp raw do
     HasuraFixture.metadata(
       [

@@ -6,7 +6,7 @@ defmodule Authzura.Sources.Hasura.Normalize.Permission do
 
   import Authzura.Sources.Hasura.Normalize.Parse
 
-  alias Authzura.Sources.Hasura.Metadata
+  alias Authzura.Sources.Hasura.{BoolExp, Metadata}
   alias Authzura.Sources.Hasura.Normalize.Parse
 
   # The permission sections of `Metadata.operations/0`, in the order the
@@ -24,9 +24,29 @@ defmodule Authzura.Sources.Hasura.Normalize.Permission do
   @query_root_fields ["select", "select_aggregate", "select_by_pk"]
   @subscription_root_fields ["select", "select_stream", "select_aggregate", "select_by_pk"]
 
+  # The keys the parsers below read. The engine ignores any other key
+  # (`known_keys!/2`).
+  @entry_keys ~w(role permission comment)
+  @write_keys ~w(backend_only validate_input)
+  @keys %{
+    insert: ~w(check set columns) ++ @write_keys,
+    select: ~w(columns filter computed_fields limit allow_aggregations
+               query_root_fields subscription_root_fields),
+    update: ~w(columns filter check set) ++ @write_keys,
+    delete: ["filter" | @write_keys]
+  }
+  @validate_input_keys ~w(type definition)
+  @http_definition_keys ~w(url headers timeout forward_client_headers)
+  @header_keys ~w(name value value_from_env)
+  @exists_keys ~w(_table _where)
+
   @doc false
   @spec sections() :: [{String.t(), atom()}]
   def sections, do: @sections
+
+  @doc false
+  @spec keys() :: %{atom() => [String.t()]}
+  def keys, do: @keys
 
   @doc """
   One permission section of a table: every role at most once
@@ -37,6 +57,70 @@ defmodule Authzura.Sources.Hasura.Normalize.Permission do
 
   def section!(entries, kind, path),
     do: named_list!(entries, path, &definition!(&1, kind, &2), "role", "role")
+
+  @doc """
+  Raises for a key no parser here reads, in any permission of `table`, an
+  entry `Table.parse!/2` accepts whose label ends `path`. Such a key has no
+  effect, so a rule that holds one can read tighter than it is. The error
+  names the place, never the key.
+  """
+  @spec known_keys!(map(), Parse.path()) :: :ok
+  def known_keys!(table, path) do
+    for {section, op} <- @sections, %{"role" => role} = entry <- maps(table[section]) do
+      at = path ++ [section, role]
+      known_keys!(entry, @entry_keys, at, "a permission")
+      known_spec!(entry["permission"], op, at ++ ["permission"])
+      string_keys!(entry, at)
+    end
+
+    :ok
+  end
+
+  defp known_spec!(spec, op, path) when is_map(spec) do
+    known_keys!(spec, @keys[op], path, "a permission")
+    for key <- ["filter", "check"], do: known_exists!(spec[key], path ++ [key])
+    optional(spec, "validate_input", path, &known_input!/2)
+  end
+
+  defp known_spec!(_spec, _op, _path), do: :ok
+
+  defp known_input!(input, path) when is_map(input) do
+    known_keys!(input, @validate_input_keys, path, "validate_input")
+    path = path ++ ["definition"]
+    definition = Map.get(input, "definition")
+    known_keys!(definition, @http_definition_keys, path, "validate_input")
+
+    if is_map(definition),
+      do: known_headers!(definition, path)
+  end
+
+  defp known_input!(_input, _path), do: :ok
+
+  defp known_headers!(definition, path) do
+    optional(
+      definition,
+      "headers",
+      path,
+      &list!(&1, &2, fn header, at -> known_keys!(header, @header_keys, at, "a header") end)
+    )
+  end
+
+  # Every `_exists` below `exp`, through logic and relationships. The operand
+  # of a comparison may be JSON that holds any key.
+  defp known_exists!(exp, path) when is_map(exp) and not is_struct(exp) do
+    for {key, inner} <- exp, not BoolExp.operator?(key) do
+      at = path ++ [key]
+      if BoolExp.exists_key?(key) and is_map(inner), do: exists_keys!(inner, at)
+      known_exists!(inner, at)
+    end
+  end
+
+  defp known_exists!(exps, path) when is_list(exps), do: list!(exps, path, &known_exists!/2)
+  defp known_exists!(_value, _path), do: :ok
+
+  defp exists_keys!(exists, path) do
+    known_keys!(exists, @exists_keys, path, "_exists")
+  end
 
   # `PermDef` (`Permission.hs:123-128`, generic `hasuraJSON` parser) and
   # `permDefToOrdJSON` (`Serialization.hs:338-344`): `comment` only when set.
@@ -224,7 +308,13 @@ defmodule Authzura.Sources.Hasura.Normalize.Permission do
 
   defp term!(key, value, path) when key in ["$not", "_not"], do: {"_not", bool_exp!(value, path)}
 
-  defp term!(key, value, path) when key in ["$exists", "_exists"] do
+  defp term!(key, value, path) do
+    if BoolExp.exists_key?(key),
+      do: exists_term!(value, path),
+      else: {key, value}
+  end
+
+  defp exists_term!(value, path) do
     object = object!(value, path)
 
     {"_exists",
@@ -233,6 +323,4 @@ defmodule Authzura.Sources.Hasura.Normalize.Permission do
        "_where" => required!(object, "_where", path, &bool_exp!/2)
      }}
   end
-
-  defp term!(key, value, _path), do: {key, value}
 end

@@ -32,8 +32,7 @@ defmodule Mix.Tasks.Authzura.Metadata.ConvertTest do
   end
 
   setup context do
-    HasuraFixture.reset_catalog!(Repo)
-    on_exit(fn -> HasuraFixture.reset_catalog!(Repo) end)
+    HasuraFixture.isolate_catalog!(Repo)
 
     project = Path.join(context.tmp_dir, "project")
     File.cp_r!(Path.join([@fixtures, "migratable", "metadata"]), project)
@@ -94,6 +93,8 @@ defmodule Mix.Tasks.Authzura.Metadata.ConvertTest do
 
       assert_has_notice(igniter, fn notice ->
         notice =~ "config :authzura, metadata: :migrations" and notice =~ "mix ecto.migrate" and
+          notice =~ "create: Application.get_env(" and notice =~ "false in production" and
+          not (notice =~ "change the migration to") and
           notice =~ "delete the YAML directory #{project}"
       end)
 
@@ -144,6 +145,38 @@ defmodule Mix.Tasks.Authzura.Metadata.ConvertTest do
     test "inherited roles" do
       project = Path.join([@fixtures, "supported", "metadata"])
       refuses(project, ~r/inherited_roles/)
+    end
+
+    test "an inline credential in the source, with the way out and without the value", %{
+      project: project
+    } do
+      file = Path.join([project, "databases", "databases.yaml"])
+
+      File.write!(
+        file,
+        String.replace(
+          File.read!(file),
+          "database_url:\n        from_env: HASURA_GRAPHQL_DATABASE_URL",
+          "database_url: postgres://app:marker_value@db/app",
+          global: false
+        )
+      )
+
+      {igniter, output, errors} = convert(project)
+      MigrationHelpers.refused(igniter, ~r/^refused: .*credential inline/)
+
+      assert Enum.any?(igniter.issues, &(&1 =~ ~s|System.fetch_env!("NAME")|))
+      refute Enum.join(igniter.issues, "\n") <> output <> errors =~ "marker_value"
+    end
+
+    test "a failed replay names the place", %{project: project} do
+      file = Path.join([project, "databases", "default", "functions", "public_get_t1.yaml"])
+      File.write!(file, File.read!(file) <> "  - role: user\n")
+
+      refuses(
+        project,
+        ~r/rebuild the normalized document.*get_t1.*function permission for role user/s
+      )
     end
 
     test "actions", %{project: project} do

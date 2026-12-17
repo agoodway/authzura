@@ -43,7 +43,7 @@ defmodule Mix.Tasks.Authzura.Metadata.Apply do
   use Mix.Task
 
   alias Authzura.MixTask
-  alias Authzura.Sources.Hasura.{Apply, MigrationRunner}
+  alias Authzura.Sources.Hasura.Apply
   alias Authzura.Sources.Hasura.Apply.Result
 
   @switches [
@@ -74,7 +74,7 @@ defmodule Mix.Tasks.Authzura.Metadata.Apply do
       [
         repo: metadata_repo,
         data_repo: repo,
-        source_name: Keyword.get_lazy(opts, :source, &MigrationRunner.source_name/0),
+        source_name: MixTask.source(opts),
         metadata: Application.get_env(:authzura, :metadata)
       ] ++
         Keyword.take(opts, [
