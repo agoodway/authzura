@@ -192,7 +192,12 @@ defmodule MyApp.Release do
     result =
       Ecto.Migrator.with_repo(MyApp.MetadataRepo, fn metadata_repo ->
         Ecto.Migrator.with_repo(MyApp.Repo, fn repo ->
-          Apply.run(dir, repo: metadata_repo, data_repo: repo, output: &IO.puts/1)
+          Apply.run(dir,
+            repo: metadata_repo,
+            data_repo: repo,
+            metadata: Application.get_env(:authzura, :metadata),
+            output: &IO.puts/1
+          )
         end)
       end)
 

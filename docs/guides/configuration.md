@@ -167,7 +167,6 @@ see [Applying metadata](metadata-apply.md).
 ## Testing
 
 Native instances also need sandbox access for supervised tenant loads.
-The infinite staleness setting below requires a test build with test hooks enabled for native instances.
 
 The version poll runs in the Store's own process. Under an Ecto SQL Sandbox
 that process owns no connection, so every poll fails, freshness is never
@@ -179,8 +178,11 @@ For the test environment only, turn the poll off and keep the generation
 loaded at start authoritative for the run:
 
 ```text
-config :my_app, MyApp.Authz, poll_interval: nil, max_staleness: :infinity
+config :my_app, MyApp.Authz, poll_interval: nil, max_staleness: 3_600_000
 ```
+
+Native instances refuse `max_staleness: :infinity`, so use a time longer than the
+test run. An instance with the Hasura source may use `:infinity`.
 
 A test that changes metadata reloads explicitly with `Authzura.reload/1`
 from a process the sandbox allows (or in a shared-mode test).

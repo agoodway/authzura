@@ -100,7 +100,8 @@ defmodule Authzura.Error do
   ## Other results
 
     * `Authzura.reload/1` returns `{:error, term}`: the load failed (database
-      error, a source error such as `:unstable_source`, or
+      error, `:native_schema_not_installed` when the native tables are missing,
+      another source error such as `:unstable_source`, or
       `{:read_only_not_enforced, setting}`); the active generation is kept.
     * `Authzura.Session.new/2` returns `{:invalid_session, kind, term}` and
       `Authzura.JWT.verify/2` its own reasons (see `t:Authzura.JWT.reason/0`).

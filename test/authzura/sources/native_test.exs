@@ -1,6 +1,8 @@
 defmodule Authzura.Sources.NativeTest do
   use Authzura.CommittedCase
 
+  import ExUnit.CaptureLog
+
   alias Authzura.Model.{Diagnostic, Permission, Relationship}
   alias Authzura.{NativeFixture, Session, Store}
   alias Authzura.Parity.Fixture
@@ -22,6 +24,27 @@ defmodule Authzura.Sources.NativeTest do
         Native.config(repo: Repo, prefix: prefix)
       end
     end
+  end
+
+  test "a database without the native tables says how to install them", %{test: instance} do
+    log =
+      capture_log(fn ->
+        start_supervised!(
+          {Authzura,
+           name: instance,
+           repo: Repo,
+           source: {Native, prefix: "not_installed"},
+           poll_interval: nil}
+        )
+
+        assert {:error, :native_schema_not_installed} = Authzura.reload(instance)
+      end)
+
+    assert log =~ "Authzura.Native.Schema.up/1"
+    assert log =~ "Authzura.Sources.Hasura"
+
+    assert %{ready?: false, last_error: :native_schema_not_installed} =
+             Authzura.status(instance)
   end
 
   test "invalid role IDs cannot spoil a mixed version lookup" do

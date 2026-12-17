@@ -336,12 +336,20 @@ defmodule Authzura.Store do
 
         Logger.warning(
           "Authzura instance #{inspect(instance)} failed to load permissions: " <>
-            inspect(error_kind(reason))
+            inspect(error_kind(reason)) <> load_hint(reason)
         )
 
         {{:error, reason}, remember(state, observed, error_kind(reason))}
     end
   end
+
+  defp load_hint(:native_schema_not_installed),
+    do:
+      ". Its tables are missing: run a migration that calls Authzura.Native.Schema.up/1 " <>
+        "(with the instance's :prefix), or pass source: {Authzura.Sources.Hasura, []} " <>
+        "to read Hasura metadata"
+
+  defp load_hint(_reason), do: ""
 
   defp failure({:error, reason}, _malformed), do: reason
   defp failure(other, malformed), do: {malformed, other}

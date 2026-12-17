@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.1 (2026-12-17)
+
+### Changed
+
+- An instance whose native tables are missing now fails to load with
+  `:native_schema_not_installed`, and the log says which migration to run.
+
+### Fixed
+
+- The release example in the metadata guide passes the `:metadata` setting, so it
+  no longer overwrites permissions that migrations manage.
+- The test configuration example works with the native source.
+
 ## 0.1.0 (2026-12-17)
 
 First release: database-first role-based access control for Ecto and PostgreSQL.

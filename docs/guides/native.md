@@ -14,7 +14,8 @@ Generate a host Ecto migration with `mix ecto.gen.migration install_authzura`.
 In its `up/0`, call `Authzura.Native.Schema.up(version: 1)`. In its
 `down/0`, call `Authzura.Native.Schema.down(version: 0)`. Run `mix ecto.migrate`
 with the deploy role. Keep the transaction enabled and use read committed
-isolation. EctoEvolver tracks the installed version.
+isolation. EctoEvolver tracks the installed version. Until the tables exist, the
+instance is not ready and its load fails with `:native_schema_not_installed`.
 
 Pin each migration's target. Add a new migration for each upgrade. During a
 rolling deploy, keep schema changes additive while older nodes still read

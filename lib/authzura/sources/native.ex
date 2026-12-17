@@ -140,13 +140,20 @@ defmodule Authzura.Sources.Native do
     }
   end
 
+  # Native queries name only Authzura's own tables, so a missing table means a
+  # database without the schema, or another `:prefix`.
   @doc false
-  @spec safe((-> result)) :: result | {:error, module()} when result: term()
+  @spec safe((-> result)) :: result | {:error, module() | :native_schema_not_installed}
+        when result: term()
   def safe(fun) do
     fun.()
   rescue
-    error in [Postgrex.Error, DBConnection.ConnectionError] -> {:error, error.__struct__}
+    error in Postgrex.Error -> {:error, query_error(error)}
+    error in DBConnection.ConnectionError -> {:error, error.__struct__}
   end
+
+  defp query_error(%{postgres: %{code: :undefined_table}}), do: :native_schema_not_installed
+  defp query_error(error), do: error.__struct__
 
   defp policy(cfg) do
     with {:ok, raw} <- Loader.read(cfg), do: {:ok, {raw, Policy.system_version(cfg)}}
