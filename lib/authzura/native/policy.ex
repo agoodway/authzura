@@ -68,10 +68,11 @@ defmodule Authzura.Native.Policy do
     """
   end
 
-  @doc "The system roles as `[id, name]` rows."
+  @doc "The system roles as `[id, name, description]` rows."
   @spec system_roles(map()) :: [list()]
   def system_roles(%{prefix: prefix} = cfg),
-    do: query!(cfg, "SELECT id::text, name FROM #{prefix}.roles WHERE is_system").rows
+    do:
+      query!(cfg, "SELECT id::text, name, description FROM #{prefix}.roles WHERE is_system").rows
 
   @doc "The system role `name` as a list of `[id]` rows: empty when there is none."
   @spec system_role_rows(map(), String.t()) :: [list()]

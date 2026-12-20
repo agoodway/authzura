@@ -6,7 +6,17 @@ defmodule Authzura.MixTask do
   alias Authzura.Sources.Hasura.MigrationRunner
   alias Authzura.Store
 
-  @hint "Check the repo's connection settings and that hdb_catalog exists."
+  @hints %{
+    hasura: "Check the repo's connection settings and that hdb_catalog exists.",
+    native:
+      "Check the repo's connection settings, that the native migration has run, and --prefix."
+  }
+  @unreadable [
+    DBConnection.ConnectionError,
+    :native_schema_not_installed,
+    :undefined_table,
+    :insufficient_privilege
+  ]
 
   # A repo module named on the command line, raising when it is missing.
   defp repo!(nil, usage), do: Mix.raise("--repo is required. #{usage}")
@@ -39,9 +49,15 @@ defmodule Authzura.MixTask do
   @spec source(keyword()) :: String.t()
   def source(opts), do: Keyword.get_lazy(opts, :source, &MigrationRunner.source_name/0)
 
-  @doc "The bounded, printable kind of a load error."
-  @spec kind(term()) :: String.t()
-  def kind(reason), do: reason |> Store.error_kind() |> inspect()
+  @doc """
+  The bounded text of a load error, with a hint when the connection or the
+  tables of the source failed.
+  """
+  @spec failure(term(), :hasura | :native) :: String.t()
+  def failure(reason, source) do
+    hint = if Store.error_kind(reason) in @unreadable, do: ". " <> @hints[source]
+    "#{Store.error_text(reason)}#{hint}"
+  end
 
   @doc "Prints a task line: `refused:` and `failed:` lines to stderr, every other line to stdout."
   @spec print(String.t()) :: :ok
@@ -49,9 +65,34 @@ defmodule Authzura.MixTask do
   def print("failed: " <> _rest = line), do: Mix.shell().error(line)
   def print(line), do: Mix.shell().info(line)
 
-  @doc "The hint printed after a load failure."
-  @spec hint() :: String.t()
-  def hint, do: @hint
+  @doc """
+  Prints the outcome of a policy dump or check and exits 1 when it is stale or
+  refused. `error_line` words the errors of the dump itself; the errors every
+  dump shares are worded here.
+  """
+  @spec finish_dump(term(), (term() -> String.t())) :: :ok
+  def finish_dump({:ok, count}, _error_line), do: print("dumped #{count} files")
+  def finish_dump(:ok, _error_line), do: print("unchanged")
+
+  def finish_dump({:stale, paths}, _error_line) do
+    Enum.each(paths, &print("stale: " <> &1))
+    exit({:shutdown, 1})
+  end
+
+  def finish_dump({:error, error}, error_line) do
+    error |> dump_line(error_line) |> print()
+    exit({:shutdown, 1})
+  end
+
+  defp dump_line(:no_directory, _error_line), do: "refused: --dir is empty"
+
+  defp dump_line({:unsafe_path, path}, _error_line),
+    do: "refused: #{path} is a symbolic link, or not a plain file or folder"
+
+  defp dump_line(%struct{} = error, _error_line) when struct in [File.Error, File.RenameError],
+    do: "failed: " <> Exception.message(error)
+
+  defp dump_line(error, error_line), do: error_line.(error)
 
   @doc "Raises the error a migration generator gives when Igniter is not a dependency."
   @spec igniter_missing!(String.t()) :: no_return()
@@ -130,9 +171,14 @@ defmodule Authzura.MixTask do
 
   defp start_repo(repo) do
     case repo.start_link(pool_size: 2, log: false) do
-      {:ok, _pid} -> :ok
-      {:error, {:already_started, _pid}} -> :ok
-      {:error, reason} -> Mix.raise("could not start #{inspect(repo)}: #{kind(reason)}. #{@hint}")
+      {:ok, _pid} ->
+        :ok
+
+      {:error, {:already_started, _pid}} ->
+        :ok
+
+      {:error, reason} ->
+        Mix.raise("could not start #{inspect(repo)}: #{failure(reason, :hasura)}")
     end
   end
 end

@@ -107,16 +107,35 @@ defmodule Authzura.Sources.Hasura do
     name = Keyword.get(opts, :source_name, @default_source)
     adapter = Keyword.get(opts, :adapter, Postgres)
     cfg = %{data_repo: data_repo, source_name: name, adapter: adapter}
-    transaction = opts |> Keyword.get(:transaction, :own) |> transaction!()
+    transaction = Keyword.get(opts, :transaction, :own)
 
     with {:ok, %{tables: tables, fks: fks}} <-
-           introspect_in(transaction, data_repo, fn -> introspect_document(cfg, json) end) do
+           Source.in_transaction(transaction, data_repo, fn ->
+             introspect_document(cfg, json)
+           end) do
       version = {:candidate, md5_hex(json)}
 
       {:ok,
        json
        |> build_snapshot(name, tables, fks, adapter, version)
        |> Validator.validate(adapter)}
+    end
+  end
+
+  @doc false
+  # The stored metadata document, the validated snapshot of its source `name`
+  # and what that source declares, read in the caller's transaction. Reading
+  # the baseline refuses a document that does not read back as it is stored.
+  @spec load_current_transaction(module(), String.t()) ::
+          {:ok, map(), Snapshot.t(), %{tables: list(), relationships: list()}} | {:error, term()}
+  def load_current_transaction(repo, name) do
+    with {:ok, _exact} <- Catalog.baseline(repo),
+         {:ok, {json, _version}} <- Reader.metadata(repo),
+         {:ok, tables} <- Metadata.tracked_tables(json, name),
+         {:ok, snapshot} <-
+           check_document(json, data_repo: repo, transaction: :current, source_name: name) do
+      {:ok, json, snapshot,
+       %{tables: tables, relationships: Metadata.declared_relationships(json, name)}}
     end
   end
 
@@ -253,20 +272,4 @@ defmodule Authzura.Sources.Hasura do
       {:error, _reason} = error -> error
     end
   end
-
-  defp introspect_in(:own, repo, fun), do: Source.read_only(repo, fun)
-
-  defp introspect_in(:current, repo, fun),
-    do: current_transaction(repo, repo.in_transaction?(), fun)
-
-  defp transaction!(transaction) when transaction in [:own, :current], do: transaction
-
-  defp transaction!(other),
-    do: raise(ArgumentError, "transaction must be :own or :current, got: #{inspect(other)}")
-
-  defp current_transaction(_repo, true, fun), do: fun.()
-
-  defp current_transaction(repo, false, _fun),
-    do:
-      raise(ArgumentError, "transaction: :current needs #{inspect(repo)} to be in a transaction")
 end

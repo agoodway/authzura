@@ -166,14 +166,17 @@ defmodule Authzura.Store.Generation do
   end
 
   @doc """
-  The roles granted execute on the tracked function `ref`, sorted (the admin
-  role is not listed), or `:error` when `ref` is not tracked.
+  The names of the roles granted execute on the tracked function `ref`, sorted
+  (the admin role is not listed), or `:error` when `ref` is not tracked.
   """
   @spec function_roles(t(), Snapshot.function_ref()) :: {:ok, [String.t()]} | :error
-  def function_roles(%__MODULE__{snapshot: %Snapshot{functions: functions}}, ref) do
+  def function_roles(%__MODULE__{snapshot: %Snapshot{functions: functions} = snapshot}, ref) do
     case functions do
-      %{^ref => roles} -> {:ok, roles |> MapSet.to_list() |> Enum.sort()}
-      _untracked -> :error
+      %{^ref => roles} ->
+        {:ok, roles |> Enum.map(&Snapshot.role_name(snapshot, &1)) |> Enum.sort()}
+
+      _untracked ->
+        :error
     end
   end
 

@@ -42,7 +42,7 @@ defmodule Authzura.Adapters.Postgres.Introspection do
   """
 
   alias Authzura.Adapter
-  alias Authzura.Model.{Column, Table}
+  alias Authzura.Model.{Column, Snapshot, Table}
   alias Authzura.Util
   alias Ecto.UUID
   alias Postgrex.TypeInfo
@@ -53,6 +53,13 @@ defmodule Authzura.Adapters.Postgres.Introspection do
   JOIN pg_namespace ns ON ns.nspname = r.s
   JOIN pg_class c ON c.relnamespace = ns.oid AND c.relname = r.n
     AND c.relkind IN ('r', 'p', 'v', 'm')
+  """
+
+  @functions_sql """
+  SELECT DISTINCT ns.nspname::text, p.proname::text
+  FROM unnest($1::text[], $2::text[]) AS r(s, n)
+  JOIN pg_namespace ns ON ns.nspname = r.s
+  JOIN pg_proc p ON p.pronamespace = ns.oid AND p.proname = r.n AND p.prokind = 'f'
   """
 
   # Column names of a constraint's key array, in key order.
@@ -280,6 +287,17 @@ defmodule Authzura.Adapters.Postgres.Introspection do
 
       {:ok, tables, Enum.map(fks, &build_fk/1)}
     end
+  end
+
+  @doc """
+  Returns which of the given functions exist, with any arguments. A procedure,
+  an aggregate or a window function is not one, as it cannot be tracked.
+  """
+  @spec functions(module(), [Snapshot.function_ref()]) ::
+          {:ok, MapSet.t(Snapshot.function_ref())} | {:error, term()}
+  def functions(repo, refs) do
+    with {:ok, rows} <- query(repo, @functions_sql, bind_params(refs)),
+         do: {:ok, MapSet.new(rows, &List.to_tuple/1)}
   end
 
   @doc """

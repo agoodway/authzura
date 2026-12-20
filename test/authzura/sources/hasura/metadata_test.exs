@@ -55,6 +55,22 @@ defmodule Authzura.Sources.Hasura.MetadataTest do
       assert {:ok, [@users]} = Metadata.tracked_tables(metadata, "default")
     end
 
+    test "declared relationships are listed whether or not they resolve" do
+      unnamed = %{using: %{foreign_key_constraint_on: "author_id"}}
+      to = &HasuraFixture.fk_relationship(&1, "no_such_column")
+
+      metadata =
+        HasuraFixture.metadata([
+          %{table: @articles, object_relationships: [to.("author"), unnamed]},
+          %{table: "no_such_table", array_relationships: [to.("rows"), to.("rows")]}
+        ])
+
+      assert Metadata.declared_relationships(metadata, "default") ==
+               [{@articles, "author"}, {{"public", "no_such_table"}, "rows"}]
+
+      assert Metadata.declared_relationships(metadata, "nope") == []
+    end
+
     test "translation reads only the named source", context do
       entries = [
         %{table: @articles, select_permissions: [grant("user", %{columns: "*", filter: %{}})]}

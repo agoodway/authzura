@@ -60,7 +60,9 @@ defmodule Authzura.Sources.Hasura.Normalize.Sections do
       refuse!([key], side)
     end
 
-    doc |> Map.get("sources") |> each_named(&source_label/2, &check_source!(&1, &2, side))
+    for {source, label} <- labelled(Map.get(doc, "sources"), &source_label/2),
+        do: check_source!(source, label, side)
+
     :ok
   end
 
@@ -70,38 +72,77 @@ defmodule Authzura.Sources.Hasura.Normalize.Sections do
     path = ["sources", label]
 
     if Map.get(source, "kind") not in @postgres_kinds, do: refuse!(path ++ ["kind"], side)
-
-    for key <- @source_lists,
-        not empty?(Map.get(source, key), %{}),
-        do: refuse!(path ++ [key], side)
-
-    for key <- @source_optional, Map.get(source, key) != nil, do: refuse!(path ++ [key], side)
-
-    source
-    |> Map.get("tables")
-    |> each_named(&table_label/2, &check_table!(&1, path ++ ["tables", &2], side))
+    with [unsupported | _rest] <- unsupported(source), do: refuse!(path ++ unsupported, side)
   end
 
   defp check_source!(_source, _label, _side), do: :ok
 
-  defp check_table!(table, path, side) when is_map(table) do
-    for key <- @table_lists,
-        not empty?(Map.get(table, key), %{}),
-        do: refuse!(path ++ [key], side)
-
-    for key <- @table_optional, Map.get(table, key) != nil, do: refuse!(path ++ [key], side)
-    :ok
+  # The paths in a source of the sections Authzura does not write.
+  defp unsupported(source) do
+    sections(source, @source_lists, @source_optional) ++
+      for {table, label} <- labelled(source["tables"], &table_label/2),
+          [section] <- sections(table, @table_lists, @table_optional),
+          do: ["tables", label, section]
   end
 
-  defp check_table!(_table, _path, _side), do: :ok
-
-  defp each_named(entries, label, check) when is_list(entries) do
-    entries
-    |> Enum.with_index()
-    |> Enum.each(fn {entry, i} -> check.(entry, label.(entry, i)) end)
+  defp sections(entry, lists, optional) when is_map(entry) do
+    lists = for key <- lists, not empty?(entry[key]), do: [key]
+    lists ++ for key <- optional, entry[key] != nil, do: [key]
   end
 
-  defp each_named(_entries, _label, _check), do: :ok
+  defp sections(_entry, _lists, _optional), do: []
+
+  defp labelled(entries, label) when is_list(entries),
+    do: entries |> Enum.with_index() |> Enum.map(fn {entry, i} -> {entry, label.(entry, i)} end)
+
+  defp labelled(_entries, _label), do: []
+
+  @doc """
+  What a reader of the permission rules of the source `name` does not read,
+  as sorted names and paths: the other top-level sections and sources, and
+  in the source every section Authzura does not write, its customization,
+  the computed field definitions and how many functions take the session.
+  """
+  @spec unread(map(), String.t()) :: [String.t()]
+  def unread(doc, name) do
+    {named, others} =
+      doc["sources"]
+      |> labelled(&source_label/2)
+      |> Enum.split_with(fn {source, _label} -> match?(%{"name" => ^name}, source) end)
+
+    sections = doc |> Map.drop(["version", "sources", "inherited_roles"]) |> present()
+
+    inside =
+      for {source, label} <- named, path <- unread_in(source), do: ["sources", label | path]
+
+    (Enum.map(sections, &[&1]) ++
+       Enum.map(others, fn {_, label} -> ["sources", label] end) ++ inside)
+    |> Enum.map(&Enum.join(&1, "."))
+    |> Enum.sort()
+  end
+
+  defp unread_in(source) do
+    computed =
+      for {table, label} <- labelled(source["tables"], &table_label/2),
+          [section] <- sections(table, ["computed_fields"], []),
+          do: ["tables", label, section]
+
+    unsupported(source) ++
+      sections(source, ["customization"], []) ++
+      computed ++ session_functions(source["functions"])
+  end
+
+  defp session_functions(functions) when is_list(functions) do
+    case Enum.count(functions, &session_argument?/1) do
+      0 -> []
+      count -> [["functions", "configuration", "session_argument (#{count} functions)"]]
+    end
+  end
+
+  defp session_functions(_functions), do: []
+
+  defp session_argument?(%{"configuration" => %{"session_argument" => name}}), do: name != nil
+  defp session_argument?(_function), do: false
 
   @doc "The keys of a metadata document that Authzura reads or refuses unless empty."
   @spec top_level_keys() :: [String.t()]

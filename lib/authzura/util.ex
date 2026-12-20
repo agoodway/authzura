@@ -20,6 +20,25 @@ defmodule Authzura.Util do
   defguard is_plain_map(term) when is_map(term) and not is_struct(term)
 
   @doc """
+  Whether `term` is text Postgres can store: a binary of valid UTF-8 with no
+  NUL byte.
+
+      iex> Authzura.Util.safe_text?("abc")
+      true
+      iex> Authzura.Util.safe_text?(<<97, 0>>)
+      false
+      iex> Authzura.Util.safe_text?(<<255>>)
+      false
+      iex> Authzura.Util.safe_text?(:abc)
+      false
+  """
+  @spec safe_text?(term()) :: boolean()
+  def safe_text?(term) when is_binary(term),
+    do: String.valid?(term) and not String.contains?(term, <<0>>)
+
+  def safe_text?(_term), do: false
+
+  @doc """
   Maps `fun` over `list`, where `fun` returns `{:ok, value}` or an error.
   Returns `{:ok, values}` in order, or the first error, without calling
   `fun` on the rest.

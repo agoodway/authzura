@@ -126,6 +126,87 @@ defmodule Authzura.Sources.Hasura.Metadata do
       end)
 
   @doc """
+  Lists the relationships declared in the source named `source_name` as
+  `{table, name}`, whether or not they resolve. An entry without a name is
+  skipped (`resolve_relationships/4` reports it).
+  """
+  @spec declared_relationships(term(), String.t()) :: [{Table.table_ref(), String.t()}]
+  def declared_relationships(metadata, source_name) do
+    for {ref, entry} <- source_entries(metadata, source_name),
+        declared <- declared(entry),
+        name <- declared_name(declared),
+        uniq: true,
+        do: {ref, name}
+  end
+
+  @typedoc """
+  A setting that Hasura applies and Authzura does not. `table` is the address
+  of a table, or of a function for the GraphQL names of one.
+  """
+  @type ignored :: %{
+          kind: :computed_fields | :subscription_root_fields | :graphql_names,
+          table: Table.table_ref(),
+          role: String.t() | nil
+        }
+
+  @doc """
+  Lists the settings of `source_name` that no Authzura permission holds: a
+  select permission's `computed_fields` grant and `subscription_root_fields`,
+  and the custom GraphQL names of a table, its columns or a function.
+  """
+  @spec ignored(term(), String.t()) :: [ignored()]
+  def ignored(metadata, source_name) do
+    tables = source_entries(metadata, source_name)
+    functions = with_source(metadata, source_name, [], &function_entries/1)
+
+    grants =
+      for {ref, entry} <- tables,
+          %{"role" => role, "permission" => %{} = spec} <- list(entry, "select_permissions"),
+          kind <- ignored_fields(spec),
+          do: %{kind: kind, table: ref, role: role}
+
+    names =
+      for {ref, %{"configuration" => %{} = config}} <- tables ++ functions,
+          custom_names?(config),
+          do: %{kind: :graphql_names, table: ref, role: nil}
+
+    Enum.sort_by(grants ++ names, &{&1.kind, &1.table, &1.role})
+  end
+
+  @doc """
+  Lists the insert permissions of `source_name` without `columns`, as
+  `{role, table}`. Hasura reads such a permission as every column it can
+  insert, and `translate/4` as none.
+  """
+  @spec inserts_without_columns(term(), String.t()) :: [{String.t(), Table.table_ref()}]
+  def inserts_without_columns(metadata, source_name) do
+    for {ref, entry} <- source_entries(metadata, source_name),
+        %{"role" => role, "permission" => %{} = spec} <- list(entry, "insert_permissions"),
+        is_nil(spec["columns"]),
+        do: {role, ref}
+  end
+
+  defp function_entries(source),
+    do: source |> list("functions") |> Enum.map(&entry(&1, "function")) |> valid_entries()
+
+  # No subscription root fields (`[]`) is a setting; no computed fields is none.
+  defp ignored_fields(spec) do
+    computed = if spec["computed_fields"] in [nil, []], do: [], else: [:computed_fields]
+
+    if is_nil(spec["subscription_root_fields"]),
+      do: computed,
+      else: [:subscription_root_fields | computed]
+  end
+
+  defp custom_names?(%{"custom_name" => name}) when is_binary(name), do: true
+
+  defp custom_names?(config) do
+    names = for key <- ["custom_root_fields", "custom_column_names"], do: config[key]
+    columns = for {_column, %{"custom_name" => name}} <- config["column_config"] || %{}, do: name
+    Enum.any?(names, &(&1 not in [nil, %{}])) or Enum.any?(columns)
+  end
+
+  @doc """
   Resolves the relationships declared in `source_name` against introspected
   `tables` and foreign keys (`Authzura.Adapter.fk()`).
 
@@ -300,12 +381,7 @@ defmodule Authzura.Sources.Hasura.Metadata do
   # Relationships.
 
   defp table_relationships(ref, entries, tables, fks) do
-    declared =
-      for entry <- entries,
-          {section, kind} <- @relationship_sections,
-          {rel, index} <- entry |> list(section) |> Enum.with_index(),
-          do: {section, kind, rel, index}
-
+    declared = Enum.flat_map(entries, &declared/1)
     counts = declared |> Enum.flat_map(&declared_name/1) |> Enum.frequencies()
     table = Map.fetch!(tables, ref)
 
@@ -330,6 +406,12 @@ defmodule Authzura.Sources.Hasura.Metadata do
   defp add_relationship({:error, path, reason}, ref, section, {rels, denied}) do
     diagnostic = %Diagnostic{severity: :deny, table: ref, path: [section | path], reason: reason}
     {rels, [diagnostic | denied]}
+  end
+
+  defp declared(entry) do
+    for {section, kind} <- @relationship_sections,
+        {rel, index} <- entry |> list(section) |> Enum.with_index(),
+        do: {section, kind, rel, index}
   end
 
   defp declared_name({_section, _kind, %{"name" => name}, _index}) when is_binary(name),

@@ -5,6 +5,7 @@ defmodule Authzura.Native.Policy.Rows do
   # so on) names one row. `cfg` is `Authzura.Sources.Native.config/1`.
 
   alias Authzura.Native.Policy
+  alias Authzura.Source
 
   @doc "Takes the policy write guard for the transaction and returns its previous setting."
   @spec allow_system_writes(map()) :: String.t() | nil
@@ -23,16 +24,17 @@ defmodule Authzura.Native.Policy.Rows do
     :ok
   end
 
-  @doc "Locks the named system roles in id order."
-  @spec lock_system_roles(map(), [String.t()]) :: :ok
+  @doc "Locks the named system roles in id order and returns the id of each, by name."
+  @spec lock_system_roles(map(), [String.t()]) :: %{String.t() => String.t()}
   def lock_system_roles(cfg, names) do
-    Policy.query!(
-      cfg,
-      "SELECT id FROM #{cfg.prefix}.roles WHERE is_system AND name=ANY($1) ORDER BY id FOR UPDATE",
-      [names]
-    )
+    %{rows: rows} =
+      Policy.query!(
+        cfg,
+        "SELECT name, id::text FROM #{cfg.prefix}.roles WHERE is_system AND name=ANY($1) ORDER BY id FOR UPDATE",
+        [names]
+      )
 
-    :ok
+    Map.new(rows, fn [name, id] -> {name, id} end)
   end
 
   @doc """
@@ -52,6 +54,17 @@ defmodule Authzura.Native.Policy.Rows do
         [[raw]] -> {raw, implied}
       end
     end
+  end
+
+  @doc """
+  The text `jsonb` gives back for `value`, whose numbers it may rewrite, read
+  without storing it.
+  """
+  @spec as_jsonb(module(), term()) :: {:ok, String.t()} | {:error, term()}
+  def as_jsonb(repo, value) do
+    with {:ok, %{rows: [[json]]}} <-
+           repo.query("SELECT $1::jsonb::text", [value], Source.quiet([])),
+         do: {:ok, json}
   end
 
   defp lock_clause(:none), do: ""

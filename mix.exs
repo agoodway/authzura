@@ -1,7 +1,7 @@
 defmodule Authzura.MixProject do
   use Mix.Project
 
-  @version "0.1.1"
+  @version "0.2.0"
   @source_url "https://github.com/agoodway/authzura"
 
   def project do
@@ -163,8 +163,15 @@ defmodule Authzura.MixProject do
         "Model structs": ~r/^Authzura\.Model\./,
         "Sources and adapters": [
           Authzura.Sources.Hasura,
+          Authzura.Compare,
+          Authzura.Compare.Difference,
           Authzura.Adapters.Postgres,
           Authzura.Adapters.Postgres.Citext
+        ],
+        "Native policy": [
+          Authzura.Native.Schema,
+          Authzura.Native.Migration,
+          Authzura.Native.Dump
         ],
         "Metadata apply": [
           Authzura.Sources.Hasura.Apply,
@@ -183,7 +190,10 @@ defmodule Authzura.MixProject do
           Mix.Tasks.Authzura.Metadata.Apply,
           Mix.Tasks.Authzura.Metadata.Convert,
           Mix.Tasks.Authzura.Metadata.Dump,
-          Mix.Tasks.Authzura.Gen.MetadataMigration
+          Mix.Tasks.Authzura.Native.Convert,
+          Mix.Tasks.Authzura.Native.Dump,
+          Mix.Tasks.Authzura.Gen.MetadataMigration,
+          Mix.Tasks.Authzura.Gen.NativeMigration
         ],
         "Internals (implementation reference)": ~r/^Authzura\./
       ],

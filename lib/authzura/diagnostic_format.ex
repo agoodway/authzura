@@ -34,22 +34,19 @@ defmodule Authzura.DiagnosticFormat do
   defp path([]), do: "-"
   defp path(path), do: Enum.join(path, ".")
 
-  @doc "The counts line: tables, select permissions, functions, denied and warnings."
+  @doc "The counts line: tables, select permissions, functions, denied, warnings and any denied writes."
   @spec summary(Snapshot.t()) :: String.t()
-  def summary(%Snapshot{
-        tables: tables,
-        permissions: permissions,
-        functions: functions,
-        diagnostics: diagnostics
-      }) do
-    selects =
-      permissions |> Map.values() |> Enum.filter(&match?(%Permission{operation: :select}, &1))
+  def summary(%Snapshot{tables: tables, functions: functions} = snapshot) do
+    selects = snapshot.permissions |> Map.values() |> Enum.count(&select?/1)
+    {denied, writes} = snapshot |> Snapshot.denied() |> Enum.split_with(&select?/1)
+    writes = if writes != [], do: ", #{length(writes)} writes denied"
 
-    denied = Enum.count(selects, &match?(%Permission{status: {:denied, _}}, &1))
-
-    "#{map_size(tables)} tables, #{length(selects)} select permissions, " <>
-      "#{map_size(functions)} functions, #{denied} denied, #{count(diagnostics, :warning)} warnings"
+    "#{map_size(tables)} tables, #{selects} select permissions, " <>
+      "#{map_size(functions)} functions, #{length(denied)} denied, " <>
+      "#{count(snapshot.diagnostics, :warning)} warnings#{writes}"
   end
+
+  defp select?(%Permission{operation: operation}), do: operation == :select
 
   @doc "Passes each diagnostic's line, then the counts line, to `output`."
   @spec report(Snapshot.t(), (String.t() -> any())) :: :ok

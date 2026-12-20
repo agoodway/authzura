@@ -20,6 +20,23 @@ defmodule Authzura.Adapters.Postgres.IntrospectionTest do
     %{tables: tables, fks: fks}
   end
 
+  test "functions/2 finds plain functions only, whatever their arguments" do
+    Repo.query!("CREATE SCHEMA kinds_of_proc")
+
+    for sql <- [
+          "CREATE FUNCTION kinds_of_proc.plain(int) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+          "CREATE FUNCTION kinds_of_proc.plain() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+          "CREATE PROCEDURE kinds_of_proc.proc() LANGUAGE sql AS 'SELECT 1'",
+          "CREATE AGGREGATE kinds_of_proc.agg(int) (SFUNC = int4pl, STYPE = int)"
+        ],
+        do: Repo.query!(sql)
+
+    refs = for name <- ~w(plain proc agg gone), do: {"kinds_of_proc", name}
+
+    assert Introspection.functions(Repo, [{"pg_catalog", "row_number"} | refs]) ==
+             {:ok, MapSet.new([{"kinds_of_proc", "plain"}])}
+  end
+
   test "reads citext columns as non-null citext", %{tables: tables} do
     email = tables[{"public", "users"}].columns["email"]
     assert email.base_kind == :citext

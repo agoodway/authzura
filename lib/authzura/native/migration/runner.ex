@@ -4,11 +4,13 @@ defmodule Authzura.Native.Migration.Runner do
   alias Authzura.Adapters.Postgres
   alias Authzura.DiagnosticFormat
   alias Authzura.Migration.{Error, Steps}
-  alias Authzura.Model.Permission
+  alias Authzura.Model.Snapshot
   alias Authzura.Native.Policy
   alias Authzura.Native.Policy.Rows
+  alias Authzura.Source
   alias Authzura.Sources.Native
   alias Authzura.Sources.Native.Loader
+  alias Authzura.Store
   alias Authzura.Validator
   alias DBConnection.EncodeError
   alias Jason.EncodeError, as: JsonEncodeError
@@ -32,20 +34,22 @@ defmodule Authzura.Native.Migration.Runner do
   @spec run(module(), list(), :up | :down, keyword()) :: :ok
   def run(repo, steps, direction, opts \\ []) do
     unless repo.in_transaction?(), do: refuse(:no_transaction)
+    unless Source.read_committed?(repo), do: refuse(:isolation, "read committed is required")
     source = source_options(repo, opts)
     cfg = Native.config(source)
     changes = steps |> Enum.map(&parse/1) |> Steps.orient(direction)
     unless Enum.uniq_by(changes, & &1.address) == changes, do: refuse(:invalid_step)
 
     previous = Rows.allow_system_writes(cfg)
-    lock_roles(cfg, changes)
+    ids = lock_roles(cfg, changes)
     checked = Enum.map(changes, &compare(cfg, &1))
-    Enum.each(checked, &apply_step(cfg, &1))
+    :ok = apply_steps(cfg, checked, ids)
     :ok = validate(source)
     Rows.restore_system_writes(cfg, previous)
     :ok
   rescue
-    _ in [PostgresError, EncodeError, JsonEncodeError] -> refuse(:invalid_value)
+    error in [PostgresError, EncodeError, JsonEncodeError] ->
+      refuse(:invalid_value, Store.error_text(error))
   end
 
   defp parse({address, opts}) when is_list(opts) do
@@ -143,56 +147,70 @@ defmodule Authzura.Native.Migration.Runner do
     end
   end
 
-  defp apply_step(_, %{from: same, to: same}), do: :ok
+  defp apply_steps(_cfg, [], _ids), do: :ok
 
-  defp apply_step(cfg, %{address: address, to: :absent}) do
+  defp apply_steps(cfg, [step | rest], ids),
+    do: apply_steps(cfg, rest, apply_step(cfg, step, ids))
+
+  defp apply_step(_, %{from: same, to: same}, ids), do: ids
+
+  defp apply_step(cfg, %{address: address, to: :absent}, ids) do
     ensure!(Steps.dependents(address, blockers(cfg, address)))
     remove(cfg, address)
+    forget(ids, address)
   end
 
-  defp apply_step(cfg, %{address: {:role, name}, from: old, to: value}) do
+  defp apply_step(cfg, %{address: {:role, name}, from: old, to: value}, ids) do
     if old != :absent and old["id"] != value["id"], do: refuse(:invalid_value)
 
-    if old == :absent,
-      do: Rows.insert_system_role!(cfg, name, value),
-      else: Rows.update_system_role!(cfg, name, value)
+    if old == :absent do
+      Rows.insert_system_role!(cfg, name, value)
+      Map.put(ids, name, value["id"])
+    else
+      Rows.update_system_role!(cfg, name, value)
+      ids
+    end
   end
 
-  defp apply_step(cfg, %{address: address, from: old, to: value}) do
+  defp apply_step(cfg, %{address: address, from: old, to: value}, ids) do
     if old != :absent, do: remove(cfg, address)
-    insert(cfg, address, value)
+    insert(cfg, address, value, ids)
+    ids
   end
+
+  defp forget(ids, {:role, name}), do: Map.delete(ids, name)
+  defp forget(ids, _), do: ids
 
   defp remove(cfg, address) do
     if Rows.delete_step(cfg, address) == :invalid_address, do: refuse(:invalid_step)
   end
 
-  defp insert(cfg, {:tracked_table, {schema, name}}, _),
+  defp insert(cfg, {:tracked_table, {schema, name}}, _, _),
     do: Rows.insert_tracked_table!(cfg, schema, name)
 
-  defp insert(cfg, {:tracked_function, {schema, name}}, _),
+  defp insert(cfg, {:tracked_function, {schema, name}}, _, _),
     do: Rows.insert_tracked_function!(cfg, schema, name)
 
-  defp insert(cfg, {:function_permission, {schema, name}, role}, _),
-    do: Rows.insert_function_permission!(cfg, schema, name, role_id(cfg, role))
+  defp insert(cfg, {:function_permission, {schema, name}, role}, _, ids),
+    do: Rows.insert_function_permission!(cfg, schema, name, role_id(ids, role))
 
-  defp insert(cfg, {:relationship, ref, kind, name}, value),
+  defp insert(cfg, {:relationship, ref, kind, name}, value, _),
     do: Rows.insert_relationship!(cfg, ref, kind, name, value)
 
-  defp insert(cfg, {:permission, role, ref, op}, value) do
+  defp insert(cfg, {:permission, role, ref, op}, value, ids) do
     fields = Map.new(@permission_fields, &{&1, value[Atom.to_string(&1)]})
 
     Policy.insert_permission!(
       cfg,
-      role_id(cfg, role),
+      role_id(ids, role),
       Map.merge(fields, %{table: ref, operation: op})
     )
   end
 
-  defp role_id(cfg, role) do
-    case read(cfg, {:role, role}, :none) do
-      %{"id" => id} -> id
-      :absent -> refuse(:missing_parent)
+  defp role_id(ids, role) do
+    case ids do
+      %{^role => id} -> id
+      _ -> refuse(:missing_parent)
     end
   end
 
@@ -250,18 +268,21 @@ defmodule Authzura.Native.Migration.Runner do
     with {:ok, snapshot} <- Native.load_current_transaction(source),
          validated = Validator.validate(snapshot, Postgres),
          :ok <- DiagnosticFormat.denied(validated.diagnostics),
-         true <- Enum.all?(validated.permissions, &allowed?/1) do
+         [] <- Snapshot.denied(validated) do
       :ok
     else
-      false -> refuse(:denied)
-      {:denied, _} -> refuse(:denied)
-      _ -> refuse(:validation)
+      {:error, reason} -> refuse(:validation, Store.error_text(reason))
+      _denied -> refuse(:denied)
     end
   end
 
-  defp allowed?({_, %Permission{status: status}}), do: status == :ok
-
   defp ensure!(:ok), do: :ok
   defp ensure!({:error, error}), do: raise(error)
-  defp refuse(kind), do: raise(Error, kind: kind, message: "native migration refused (#{kind})")
+
+  @spec refuse(atom()) :: no_return()
+  @spec refuse(atom(), String.t() | nil) :: no_return()
+  defp refuse(kind, detail \\ nil) do
+    detail = if detail, do: ": " <> detail
+    raise Error, kind: kind, message: "native migration refused (#{kind})#{detail}"
+  end
 end

@@ -1,14 +1,17 @@
 defmodule Mix.Tasks.Authzura.Check do
-  @shortdoc "Checks Hasura select permissions against the database"
+  @shortdoc "Checks Hasura or native permissions against the database"
 
   @moduledoc """
-  Loads a Hasura v2 project's permissions and reports what Authzura denies.
+  Loads a Hasura v2 project's permissions, or with `--native` the native
+  system policy, and reports what Authzura denies.
 
       mix authzura.check --repo MyApp.Repo [--metadata-repo MyApp.MetadataRepo] [--source NAME] [--strict]
+      mix authzura.check --repo MyApp.Repo --native [--prefix authzura] [--strict]
 
   The task starts the repo (and the metadata repo, when given), then runs
-  `Authzura.Sources.Hasura.load/1` and `Authzura.Validator`, exactly as an
-  instance does at boot. It only reads.
+  `Authzura.Sources.Hasura.load/1` (its native counterpart with
+  `--native`) and `Authzura.Validator`, exactly as an instance does at boot.
+  It only reads.
 
   Every diagnostic is printed on one line:
 
@@ -16,8 +19,11 @@ defmodule Mix.Tasks.Authzura.Check do
 
   A function diagnostic prints `fn:schema.name` in the table position.
 
+  With `--native` the role prints as its name, not its id.
+
   Parts a diagnostic does not carry print as `-`. The last line counts the
-  tables, select permissions, denials and warnings. No metadata is printed.
+  tables, select permissions, denied select permissions, warnings and, when
+  there are any, denied writes. No metadata is printed.
 
   A `deny` means that role, table and operation is refused at runtime. A
   `warning` is a narrower loss, such as a relationship that cannot be
@@ -30,9 +36,9 @@ defmodule Mix.Tasks.Authzura.Check do
   from Hasura (see the Metadata migrations guide).
 
   The task exits 1 when any permission or relationship is denied (a `deny`
-  diagnostic), or when the load itself fails (only a bounded error kind is
-  printed, never the raw reason), and 0 otherwise. `--strict`
-  also exits 1 on warnings.
+  diagnostic), with `--native` also when a write is denied, or when the load
+  itself fails (only a bounded error kind is printed, never the raw reason),
+  and 0 otherwise. `--strict` also exits 1 on warnings.
 
   Example output:
 
@@ -50,6 +56,9 @@ defmodule Mix.Tasks.Authzura.Check do
       (default: `--repo`)
     * `--source` - the Hasura source name (default: the configured
       `config :authzura, metadata_source:`, else `default`)
+    * `--native` - check the native system policy; it cannot be combined with
+      `--metadata-repo` or `--source`
+    * `--prefix` - the native schema (default `authzura`); only with `--native`
     * `--strict` - fail on warnings too
   """
 
@@ -63,11 +72,18 @@ defmodule Mix.Tasks.Authzura.Check do
   alias Authzura.DiagnosticFormat
   alias Authzura.MixTask
   alias Authzura.Model.{Diagnostic, Snapshot}
-  alias Authzura.Sources.Hasura
+  alias Authzura.Sources.{Hasura, Native}
   alias Authzura.Validator
 
-  @switches [repo: :string, metadata_repo: :string, source: :string, strict: :boolean]
-  @usage "usage: mix authzura.check --repo MyApp.Repo [--metadata-repo R] [--source NAME] [--strict]"
+  @switches [
+    repo: :string,
+    metadata_repo: :string,
+    source: :string,
+    strict: :boolean,
+    native: :boolean,
+    prefix: :string
+  ]
+  @usage "usage: mix authzura.check --repo MyApp.Repo [--metadata-repo R] [--source NAME] [--strict] [--native [--prefix P]]"
 
   @doc "Runs the check; see the moduledoc."
   @impl Mix.Task
@@ -75,16 +91,42 @@ defmodule Mix.Tasks.Authzura.Check do
   def run(args) do
     {opts, %{}} = MixTask.parse!(args, @switches, [], @usage)
 
+    native? = Keyword.get(opts, :native, false)
+    options!(opts, native?)
+
     {repo, metadata_repo} =
       MixTask.boot!(Keyword.get(opts, :repo), Keyword.get(opts, :metadata_repo), @usage)
 
-    source = MixTask.source(opts)
-
-    [repo: metadata_repo, data_repo: repo, source_name: source]
-    |> Hasura.load()
+    native?
+    |> load(opts, repo, metadata_repo)
     |> validated()
-    |> report(Keyword.get(opts, :strict, false))
+    |> report(Keyword.get(opts, :strict, false), if(native?, do: :native, else: :hasura))
     |> finish()
+  end
+
+  # `--prefix` belongs to `--native`, `--source` and `--metadata-repo` to Hasura.
+  defp options!(opts, native?) do
+    cond do
+      native? and (opts[:source] || opts[:metadata_repo]) ->
+        Mix.raise("--native cannot be combined with --source or --metadata-repo. #{@usage}")
+
+      not native? and opts[:prefix] ->
+        Mix.raise("--prefix is used only with --native. #{@usage}")
+
+      true ->
+        :ok
+    end
+  end
+
+  defp load(native?, opts, repo, metadata_repo) do
+    if native?,
+      do: Native.load([repo: repo] ++ Keyword.take(opts, [:prefix])),
+      else:
+        Hasura.load(
+          repo: metadata_repo,
+          data_repo: repo,
+          source_name: MixTask.source(opts)
+        )
   end
 
   # The Store validates what a source loads; the task does the same.
@@ -93,13 +135,17 @@ defmodule Mix.Tasks.Authzura.Check do
 
   # Reporting.
 
-  defp report({:ok, %Snapshot{diagnostics: diagnostics} = snapshot}, strict?) do
-    DiagnosticFormat.report(snapshot, &Mix.shell().info(&1))
-    Enum.any?(diagnostics, &fails?(&1, strict?))
+  # Hasura still honours a write that Authzura denies; nothing honours a native one.
+  defp report({:ok, %Snapshot{} = snapshot}, strict?, source) do
+    diagnostics = Snapshot.named_diagnostics(snapshot)
+    DiagnosticFormat.report(%{snapshot | diagnostics: diagnostics}, &Mix.shell().info(&1))
+
+    Enum.any?(diagnostics, &fails?(&1, strict?)) or
+      (source == :native and Snapshot.denied(snapshot) != [])
   end
 
-  defp report({:error, reason}, _strict?) do
-    Mix.shell().error("load failed: #{MixTask.kind(reason)}. #{MixTask.hint()}")
+  defp report({:error, reason}, _strict?, source) do
+    Mix.shell().error("load failed: #{MixTask.failure(reason, source)}")
     true
   end
 

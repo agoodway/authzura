@@ -33,6 +33,20 @@ defmodule Authzura.Store.GenerationTest do
       assert Generation.function_roles(generation(), {"public", "locked"}) == {:ok, []}
       assert Generation.function_roles(generation(), {"public", "nope"}) == :error
     end
+
+    test "gives the names of roles the source keys by id, sorted by name" do
+      generation =
+        update_in(generation().snapshot, fn snapshot ->
+          roles = %{
+            "1" => %{name: "user", system?: true},
+            "2" => %{name: "editor", system?: true}
+          }
+
+          %{snapshot | roles: roles, functions: %{@search => MapSet.new(["1", "2"])}}
+        end)
+
+      assert Generation.function_roles(generation, @search) == {:ok, ["editor", "user"]}
+    end
   end
 
   describe "function_allowed?/3" do

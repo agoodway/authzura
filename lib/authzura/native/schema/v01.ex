@@ -28,14 +28,13 @@ defmodule Authzura.Native.Schema.V01 do
       raise Error, kind: :no_transaction, message: "native rollback requires a transaction"
     end
 
-    opts = Source.quiet([])
-
-    # A stronger isolation level can retain a snapshot taken before the lock.
-    unless repo.query!("SHOW transaction_isolation", [], opts).rows == [["read committed"]] do
+    unless Source.read_committed?(repo) do
       raise Error,
         kind: :would_drop_policy,
         message: "native rollback requires read committed isolation"
     end
+
+    opts = Source.quiet([])
 
     # Permissions and relationships reference these roots by foreign key.
     tables =

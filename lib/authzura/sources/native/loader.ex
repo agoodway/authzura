@@ -26,7 +26,7 @@ defmodule Authzura.Sources.Native.Loader do
      %{
        refs: refs(cfg),
        roles:
-         Map.new(Policy.system_roles(cfg), fn [id, name] ->
+         Map.new(Policy.system_roles(cfg), fn [id, name, _description] ->
            {id, %{name: name, system?: true}}
          end),
        relationships: Policy.relationships(cfg),
@@ -113,6 +113,7 @@ defmodule Authzura.Sources.Native.Loader do
   rescue
     ArithmeticError -> decimal
     ArgumentError -> decimal
+    Decimal.Error -> decimal
   end
 
   defp exact_numbers(map) when is_map(map),

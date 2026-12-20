@@ -26,7 +26,7 @@ It needs the optional `yaml_elixir` dependency:
 ```elixir
 def deps do
   [
-    {:authzura, "~> 0.1"},
+    {:authzura, "~> 0.2"},
     {:yaml_elixir, "~> 2.12"}
   ]
 end

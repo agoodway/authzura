@@ -12,6 +12,10 @@ user and ask before running it:
 npx skills add agoodway/GoodSkills --skill authzura
 ```
 
+To move from the Hasura source to native rules, run `mix authzura.native.convert` and follow
+`docs/guides/native.md`, "Moving from the Hasura source". Do not switch the
+source until `Authzura.Compare.run/2` reports no differences.
+
 Guides: https://hexdocs.pm/authzura
 
 These rules always apply:

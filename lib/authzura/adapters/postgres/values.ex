@@ -335,9 +335,7 @@ defmodule Authzura.Adapters.Postgres.Values do
   defp since(_error, _min), do: :error
 
   # Postgres text cannot hold NUL, and Postgrex would raise on invalid UTF-8.
-  defp text(s), do: s |> safe_text?() |> checked(s)
-
-  defp safe_text?(s), do: String.valid?(s) and not String.contains?(s, <<0>>)
+  defp text(s), do: s |> Util.safe_text?() |> checked(s)
 
   defp checked(true, value), do: {:ok, value}
   defp checked(false, _value), do: :error
@@ -349,7 +347,7 @@ defmodule Authzura.Adapters.Postgres.Values do
   # A JSON value Postgrex can encode and jsonb accepts (no NUL, so no \u0000).
   defp json(value), do: value |> json?() |> checked(value)
 
-  defp json?(value) when is_binary(value), do: safe_text?(value)
+  defp json?(value) when is_binary(value), do: Util.safe_text?(value)
 
   defp json?(n) when is_integer(n),
     do: n |> abs() |> :binary.encode_unsigned() |> bit_size() <= @max_json_integer_bits

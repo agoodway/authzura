@@ -76,6 +76,24 @@ defmodule Authzura.Sources.NativeTest do
            ] = Map.to_list(snapshot.permissions)
   end
 
+  test "a number below the float range denies only its permission, without the value" do
+    id = reader()
+    tiny = NativeFixture.system_role(Repo, "tiny", [@grant])
+
+    system_sql("""
+    UPDATE authzura.permissions SET filter = '{"v":1,"where":{"id":{"gt":1e-310}}}'::jsonb
+    WHERE role_id = '#{tiny}'::uuid
+    """)
+
+    assert {:ok, snapshot} = Native.load(repo: Repo)
+    assert %Permission{status: :ok} = snapshot.permissions[{id, @articles, :select}]
+
+    assert %Permission{status: {:denied, [%Diagnostic{role: ^tiny} = diagnostic]}} =
+             snapshot.permissions[{tiny, @articles, :select}]
+
+    refute inspect(diagnostic) =~ "310"
+  end
+
   test "relationships, tracked tables and functions survive without grants" do
     reader()
     system_sql("INSERT INTO authzura.tracked_tables VALUES ('public','users')")

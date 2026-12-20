@@ -41,7 +41,7 @@ dependencies, and `yaml_elixir` for the converter, as
 ```elixir
 def deps do
   [
-    {:authzura, "~> 0.1"},
+    {:authzura, "~> 0.2"},
     {:igniter, "~> 0.8", only: [:dev, :test]},
     {:yaml_elixir, "~> 2.12"}
   ]

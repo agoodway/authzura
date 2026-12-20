@@ -13,8 +13,10 @@ defmodule Authzura.Native.Migration do
   `Authzura.Migration.Error` and rolls back the transaction.
   """
 
-  alias Authzura.Migration
+  alias Authzura.{Compare, Migration, Store}
+  alias Authzura.Migration.Error
   alias Authzura.Native.Migration.Runner
+  alias Authzura.Sources.Hasura.MigrationRunner
   alias Ecto.Migration, as: EctoMigration
 
   @doc "Imports the native policy helpers into a migration."
@@ -36,7 +38,9 @@ defmodule Authzura.Native.Migration do
           replace_tracked_function: 2,
           replace_function_permission: 3,
           transition: 1,
-          transition: 2
+          transition: 2,
+          check_hasura_equivalence: 0,
+          check_hasura_equivalence: 1
         ]
     end
   end
@@ -94,6 +98,69 @@ defmodule Authzura.Native.Migration do
       fn -> Runner.run(EctoMigration.repo(), resolved, :up, opts) end,
       fn -> Runner.run(EctoMigration.repo(), resolved, :down, opts) end
     )
+  end
+
+  @max_lines 20
+
+  @doc """
+  Queues a check that the Hasura rules and the native rules are equivalent.
+
+  Place it after the steps that change rules. On `up` it runs
+  `Authzura.Compare.run/2` inside the migration's transaction, so it sees the
+  rows the earlier steps wrote and not yet committed. When the rules differ,
+  or either side cannot be loaded, it raises `Authzura.Migration.Error` with
+  kind `:not_equivalent`, which rolls the migration back. The message holds
+  the number of differences and the first #{@max_lines} as
+  `Authzura.Compare.line/1`, never a rule value. A migration that runs
+  outside a transaction (`@disable_ddl_transaction true`) raises kind
+  `:no_transaction` when the check is queued, before any queued command runs.
+
+  Options: `:prefix`, `:source_name` and `:accept_warnings`, as for
+  `Authzura.Compare.run/2`. Any other option raises `ArgumentError`.
+
+  What the check does not cover:
+
+    * A change another writer commits to the Hasura metadata after the check
+      is not seen. Stop other metadata writers, such as the Hasura console,
+      until the migration has committed.
+    * Only the named source is compared; rules in another source of the
+      document are not seen.
+    * Both stores must be in the migration's repo.
+    * The check runs again whenever migrations replay, including on an empty
+      database, so the Hasura metadata must hold matching rules at that point.
+    * In `change/0` rollback does nothing. Called from `down/0` it compares.
+  """
+  @spec check_hasura_equivalence() :: :ok
+  @spec check_hasura_equivalence(keyword()) :: :ok
+  def check_hasura_equivalence(opts \\ []) do
+    opts = Keyword.validate!(opts, [:prefix, :source_name, accept_warnings: []])
+    MigrationRunner.in_transaction!(EctoMigration.repo())
+
+    EctoMigration.execute(
+      fn -> assert_equivalent(EctoMigration.repo(), opts) end,
+      fn -> :ok end
+    )
+  end
+
+  defp assert_equivalent(repo, opts) do
+    case Compare.run(repo, [transaction: :current] ++ opts) do
+      {:ok, %{differences: []}} -> :ok
+      {:ok, %{differences: differences}} -> refuse(summary(differences))
+      {:error, reason} -> refuse("comparison failed: " <> Store.error_text(reason))
+    end
+  end
+
+  defp summary(differences) do
+    lines = differences |> Enum.take(@max_lines) |> Enum.map(&Compare.line/1)
+    count = length(differences)
+    noun = if count == 1, do: "difference", else: "differences"
+    Enum.join(["#{count} #{noun}, showing #{length(lines)}:" | lines], "\n")
+  end
+
+  defp refuse(message) do
+    raise Error,
+      kind: :not_equivalent,
+      message: "native migration refused (not_equivalent): " <> message
   end
 
   defp resolve({{:permission, role, table, op}, opts}),

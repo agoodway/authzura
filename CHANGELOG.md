@@ -5,6 +5,45 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.2.0 (2026-12-20)
+
+Move from the Hasura source to native rules without a manual rewrite.
+
+### Added
+
+- `mix authzura.native.convert` writes one migration that creates the native
+  rules of the stored Hasura metadata. It refuses what it cannot convert, with
+  the reason and the next step, and prints what it ignores and what it does not
+  read. `--accept-warning KIND` accepts a warning of one kind.
+- `Authzura.Compare.run/2` compares the Hasura rules with the native rules and
+  lists every difference. `Authzura.Compare.line/1` words one
+  difference.
+- `Authzura.Native.Migration.check_hasura_equivalence/1` runs that comparison
+  inside a migration and rolls it back when the sources differ.
+- `mix authzura.native.dump` writes the native system policy to readable JSON
+  files, and `--check` fails when they are stale.
+- `mix authzura.check --native` validates the native policy.
+- `mix authzura.gen.native_migration` takes `--function` and
+  `--function-permission`.
+- A guide, "Moving from the Hasura source", with the order of a safe move.
+
+### Changed
+
+- `Authzura.function_roles/2` returns role names on the native source,
+  as it does on the Hasura source.
+- Errors from the database name the PostgreSQL condition, such as
+  `undefined_table` or `insufficient_privilege`, and never a statement or a
+  value. This also changes `last_error` of an instance's status and the
+  `error_class` of the load telemetry.
+- A native migration is refused when the transaction is not `read committed`.
+- `mix authzura.metadata.dump` refuses a directory that holds a `roles.json`,
+  the file of a native dump, or is itself a symbolic link.
+
+### Fixed
+
+- One permission with an extremely small number in a filter no longer stops the
+  whole native load.
+
 ## 0.1.1 (2026-12-17)
 
 ### Changed

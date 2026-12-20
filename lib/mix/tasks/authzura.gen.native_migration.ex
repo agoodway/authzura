@@ -8,13 +8,14 @@ if Code.ensure_loaded?(Igniter.Mix.Task) do
         mix authzura.gen.native_migration NAME --repo MyApp.Repo [--prefix authzura] [addresses] [--drop]
 
     Address flags can be repeated. Use `--role reader`, `--table public.posts`,
-    `--permission reader:public.posts:select` or
-    `--relationship public.posts:object:author`. Each step copies the current
+    `--permission reader:public.posts:select`,
+    `--relationship public.posts:object:author`, `--function public.search` or
+    `--function-permission public.search:reader`. Each step copies the current
     row into both `from:` and `to:`. Edit `to:` before migrating. A missing
     row is represented by `:absent`.
 
     With `--drop`, the migration also drops dependent system grants and
-    relationships first. It never removes tenant roles or assignments.
+    relationships first, including the grants of a dropped function. It never removes tenant roles or assignments.
     """
 
     use Igniter.Mix.Task
@@ -24,11 +25,19 @@ if Code.ensure_loaded?(Igniter.Mix.Task) do
     alias Authzura.Source
     alias Authzura.Sources.Hasura.MigrationFile
     alias Authzura.Sources.Native.Loader
+    alias Authzura.Store
     alias Igniter.Libs.Ecto, as: IgniterEcto
 
-    @addresses [role: :keep, table: :keep, permission: :keep, relationship: :keep]
+    @addresses [
+      role: :keep,
+      table: :keep,
+      permission: :keep,
+      relationship: :keep,
+      function: :keep,
+      function_permission: :keep
+    ]
     @switches [repo: :string, prefix: :string, drop: :boolean] ++ @addresses
-    @usage "usage: mix authzura.gen.native_migration NAME --repo MyApp.Repo [--prefix authzura] [--role name] [--table s.t] [--permission role:s.t:op] [--relationship s.t:kind:name] [--drop]"
+    @usage "usage: mix authzura.gen.native_migration NAME --repo MyApp.Repo [--prefix authzura] [--role name] [--table s.t] [--permission role:s.t:op] [--relationship s.t:kind:name] [--function s.f] [--function-permission s.f:role] [--drop]"
 
     @impl Igniter.Mix.Task
     def info(_argv, _composing_task),
@@ -57,7 +66,7 @@ if Code.ensure_loaded?(Igniter.Mix.Task) do
           |> Igniter.add_notice("edit the to: values, then run `mix ecto.migrate`")
 
         {:error, reason} ->
-          Igniter.add_issue(igniter, "Cannot read native policy (#{MixTask.kind(reason)}).")
+          Igniter.add_issue(igniter, "Cannot read native policy (#{Store.error_text(reason)}).")
       end
     end
 
@@ -104,6 +113,22 @@ if Code.ensure_loaded?(Igniter.Mix.Task) do
         {:relationship, table, type, name}
       else
         _ -> malformed!(:relationship)
+      end
+    end
+
+    defp address(:function, value) do
+      case Migration.parse_qualified(value) do
+        {:ok, function} -> {:tracked_function, function}
+        :error -> malformed!(:function)
+      end
+    end
+
+    defp address(:function_permission, value) do
+      with [raw, role] when role != "" <- String.split(value, ":", parts: 2),
+           {:ok, function} <- Migration.parse_qualified(raw) do
+        {:function_permission, function, role}
+      else
+        _ -> malformed!(:function_permission)
       end
     end
 

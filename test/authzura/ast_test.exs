@@ -68,6 +68,28 @@ defmodule Authzura.ASTTest do
     end
   end
 
+  describe "map_operands/2" do
+    test "replaces operands at any depth and nothing else" do
+      tree = fn name ->
+        session = {:compare, "a", :eq, {:session, name}}
+
+        {:and,
+         [
+           session,
+           {:or, [{:not, session}]},
+           {:relationship, "r", session},
+           {:exists, {"public", "t"}, session},
+           {:compare, "b", :eq, {:literal, "x"}}
+         ]}
+      end
+
+      assert AST.map_operands(tree.("x"), fn
+               {:session, name} -> {:session, name <> "-y"}
+               literal -> literal
+             end) == tree.("x-y")
+    end
+  end
+
   describe "root_columns/1" do
     test "excludes columns inside relationship and exists subtrees" do
       ast =

@@ -47,6 +47,12 @@ defmodule Authzura.Source do
   @spec quiet(keyword()) :: keyword()
   def quiet(opts), do: [log: false, telemetry_event: nil] ++ opts
 
+  @doc false
+  # A stronger isolation level can retain a snapshot taken before a lock.
+  @spec read_committed?(module()) :: boolean()
+  def read_committed?(repo),
+    do: repo.query!("SHOW transaction_isolation", [], quiet([])).rows == [["read committed"]]
+
   @isolation "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
 
   @doc false
@@ -101,4 +107,22 @@ defmodule Authzura.Source do
       end
     end)
   end
+
+  @doc false
+  # Runs `fun` in a transaction of its own (`:own`, as `read_only/2`) or on
+  # the caller's connection and transaction (`:current`), which must be open.
+  @spec in_transaction(:own | :current, module(), (-> result)) :: result | {:error, term()}
+        when result: {:ok, term()} | {:error, term()}
+  def in_transaction(:own, repo, fun), do: read_only(repo, fun)
+
+  def in_transaction(:current, repo, fun) do
+    unless repo.in_transaction?() do
+      raise ArgumentError, "transaction: :current needs #{inspect(repo)} to be in a transaction"
+    end
+
+    fun.()
+  end
+
+  def in_transaction(other, _repo, _fun),
+    do: raise(ArgumentError, "transaction must be :own or :current, got: #{inspect(other)}")
 end

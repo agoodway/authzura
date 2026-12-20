@@ -27,7 +27,7 @@ Authzura needs Elixir 1.19 or later and PostgreSQL 18.
 ```elixir
 def deps do
   [
-    {:authzura, "~> 0.1"}
+    {:authzura, "~> 0.2"}
   ]
 end
 ```
@@ -128,9 +128,15 @@ The Hasura adapter enforces existing Hasura v2 permissions, with or without a
 running Hasura server. See
 [Hasura compatibility](docs/guides/hasura.md).
 
+Version 0.2 adds a path from Hasura permissions to native ones.
+`mix authzura.native.convert` writes the stored Hasura rules as one native
+migration, and that migration is rolled back if the two rule sets differ. See
+[moving from the Hasura source](docs/guides/native.md#moving-from-the-hasura-source).
+
 ## Documentation
 
-- [Native permissions](docs/guides/native.md): roles, filters, tenant roles, assignments and audit
+- [Native permissions](docs/guides/native.md): roles, filters, tenant roles, assignments and audit, and
+  [moving from the Hasura source](docs/guides/native.md#moving-from-the-hasura-source)
 - [Querying](docs/guides/querying.md): sessions and JWT, reads, request input, preloads and errors
 - [Configuration](docs/guides/configuration.md): options, freshness, reloading and telemetry
 - [Security](docs/guides/security.md): what is denied, database privileges and side channels

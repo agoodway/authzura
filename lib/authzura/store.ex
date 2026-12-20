@@ -62,8 +62,10 @@ defmodule Authzura.Store do
 
   alias Authzura.Model.{Diagnostic, Permission, Snapshot}
   alias Authzura.{Options, Telemetry, Validator}
+  alias Authzura.Sources.Hasura.Catalog.Error, as: CatalogError
   alias Authzura.Sources.Native
   alias Authzura.Store.{Freshness, Generation, RoleCache}
+  alias Postgrex.Error, as: PostgresError
 
   require Logger
 
@@ -86,8 +88,9 @@ defmodule Authzura.Store do
 
   @typedoc """
   A bounded summary of a failure reason: `{:exception, module}`,
-  `{:exit, tag}`, the module of a struct reason (such as `Postgrex.Error`),
-  a bare atom, the atom tag of a tagged tuple, or `:other`.
+  `{:exit, tag}`, the condition name of a PostgreSQL error (such as
+  `:insufficient_privilege`), the module of any other struct, a bare atom, the
+  atom tag of a tagged tuple, or `:other`.
   """
   @type error_kind :: {:exception, module()} | {:exit, atom()} | atom()
 
@@ -607,7 +610,16 @@ defmodule Authzura.Store do
   @spec error_kind(term()) :: error_kind()
   def error_kind({:exception, %module{}}), do: {:exception, module}
   def error_kind({:exit, reason}), do: {:exit, Telemetry.reason_class(reason)}
+
+  def error_kind(%PostgresError{postgres: %{code: code}}) when is_atom(code) and code != nil,
+    do: code
+
   def error_kind(reason), do: Telemetry.reason_class(reason)
+
+  @doc "The text of `error_kind/1`. A refused catalog read gives its own message."
+  @spec error_text(term()) :: String.t()
+  def error_text(%CatalogError{} = refused), do: Exception.message(refused)
+  def error_text(reason), do: reason |> error_kind() |> inspect()
 
   defp report({:error, _not_ready}) do
     %{

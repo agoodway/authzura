@@ -1,6 +1,7 @@
 defmodule Authzura.Sources.Native.Filter do
   @moduledoc """
-  Parses versioned native filters and presets, or bare input expressions.
+  Parses versioned native filters and presets, or bare input expressions, and
+  writes a parsed filter or preset set back as the native document.
   Only an explicit session tag can introduce a session reference. Tenant
   predicates see the base role's select columns and allowed variables only.
   """
@@ -10,7 +11,7 @@ defmodule Authzura.Sources.Native.Filter do
   import Authzura.FilterRules,
     only: [node: 3, add_error: 3, collect: 3, push: 2, bind: 1, wrap: 2, fail: 3]
 
-  alias Authzura.{AST, FilterRules}
+  alias Authzura.{AST, FilterRules, Util}
   alias Authzura.Model.{Column, Relationship, Table}
 
   @operators %{
@@ -263,6 +264,159 @@ defmodule Authzura.Sources.Native.Filter do
       do: {:ok, {:session, name}},
       else: {:error, :session_variable_not_allowed}
   end
+
+  @operator_keys Map.new(@operators, fn {key, op} -> {op, key} end)
+  @group_keys Map.new(@groups, fn {key, group} -> {group, key} end)
+  # Field names the parser reads as syntax, so a column or relationship cannot carry them.
+  @reserved Map.keys(@groups) ++ ["not", "exists"]
+
+  @typep encoded :: {:ok, term()} | {:error, :unencodable}
+
+  @doc """
+  Writes a parsed filter as the versioned native document `parse/3` reads
+  back to the same tree. Plain JSON values only: a literal the adapter cast
+  at load (`Decimal`, `Date`, `NaiveDateTime`, `DateTime`) is written as the
+  scalar the parser casts back to that value. A tree or value with no such
+  form is `:unencodable`.
+
+  A number is written as a JSON number, so it is equal by value, not
+  necessarily identical, once stored as `jsonb` (`1000.0` is stored as `1000`).
+  Every other value comes back identical.
+  """
+  @spec encode(AST.t()) :: {:ok, map()} | {:error, :unencodable}
+  def encode(ast) do
+    with {:ok, expr} <- encode_expression(ast), do: {:ok, %{"v" => 1, "where" => expr}}
+  end
+
+  @doc """
+  Writes presets as the versioned native document `parse_presets/2` reads
+  back, or `nil` when there are none.
+  """
+  @spec encode_presets(%{String.t() => AST.value()}) ::
+          {:ok, map() | nil} | {:error, :unencodable}
+  def encode_presets(presets) when presets == %{}, do: {:ok, nil}
+
+  def encode_presets(presets) when is_plain_map(presets) do
+    with {:ok, set} <- Util.map_ok(Map.to_list(presets), &encode_preset/1),
+         do: {:ok, %{"v" => 1, "set" => Map.new(set)}}
+  end
+
+  defp encode_preset({name, value}) do
+    with {:ok, name} <- text(name),
+         {:ok, operand} <- encode_operand(value),
+         do: {:ok, {name, operand}}
+  end
+
+  @spec encode_expression(term()) :: encoded()
+  defp encode_expression({group, children})
+       when is_map_key(@group_keys, group) and is_list(children) do
+    with {:ok, exprs} <- Util.map_ok(children, &encode_expression/1),
+         do: {:ok, %{Map.fetch!(@group_keys, group) => exprs}}
+  end
+
+  defp encode_expression({:not, child}) do
+    with {:ok, expr} <- encode_expression(child), do: {:ok, %{"not" => expr}}
+  end
+
+  defp encode_expression({:relationship, name, child}) do
+    with {:ok, name} <- field(name),
+         {:ok, expr} <- encode_expression(child),
+         do: {:ok, %{name => expr}}
+  end
+
+  defp encode_expression({:exists, {schema, name}, child}) do
+    with {:ok, schema} <- text(schema),
+         {:ok, name} <- text(name),
+         {:ok, expr} <- encode_expression(child),
+         do: {:ok, %{"exists" => %{"table" => [schema, name], "where" => expr}}}
+  end
+
+  defp encode_expression({:compare, column, op, value}) when is_map_key(@operator_keys, op) do
+    with {:ok, column} <- field(column),
+         {:ok, operand} <- encode_operand(op, value),
+         do: {:ok, %{column => %{Map.fetch!(@operator_keys, op) => operand}}}
+  end
+
+  defp encode_expression(_ast), do: unencodable()
+
+  defp encode_operand(:is_null, {:literal, true}), do: {:ok, nil}
+  defp encode_operand(:is_null, {:literal, false}), do: {:ok, "not.null"}
+  defp encode_operand(:is_null, _value), do: unencodable()
+  defp encode_operand(_op, value), do: encode_operand(value)
+
+  defp encode_operand({:session, name}), do: bare_session(name)
+
+  defp encode_operand({:literal, value}) do
+    with {:ok, scalar} <- scalar(value), do: {:ok, tagged(scalar)}
+  end
+
+  defp encode_operand(_value), do: unencodable()
+
+  # A map would be read as a tag, so it is wrapped.
+  defp tagged(scalar) when is_map(scalar), do: %{"literal" => scalar}
+  defp tagged(scalar), do: scalar
+
+  # Only a name the parser folds back to itself is written, which refuses
+  # `x-authzura-` names.
+  defp bare_session("x-hasura-" <> bare = name) do
+    with {:ok, bare} <- text(bare),
+         true <- bare != "" and FilterRules.session_name(bare) == name do
+      {:ok, %{"session" => bare}}
+    else
+      _unwritable -> unencodable()
+    end
+  end
+
+  defp bare_session(_name), do: unencodable()
+
+  defp scalar(value) when is_nil(value) or is_boolean(value) or is_number(value), do: {:ok, value}
+
+  defp scalar(value) when is_binary(value), do: text(value)
+
+  defp scalar(%Decimal{} = decimal), do: decimal(decimal)
+  defp scalar(%Date{} = date), do: {:ok, Date.to_iso8601(date)}
+  defp scalar(%NaiveDateTime{} = naive), do: {:ok, NaiveDateTime.to_iso8601(naive)}
+
+  defp scalar(%DateTime{time_zone: "Etc/UTC"} = datetime),
+    do: {:ok, DateTime.to_iso8601(datetime)}
+
+  defp scalar(values) when is_list(values), do: Util.map_ok(values, &scalar/1)
+
+  defp scalar(map) when is_plain_map(map) do
+    with {:ok, entries} <- Util.map_ok(Map.to_list(map), &entry/1), do: {:ok, Map.new(entries)}
+  end
+
+  defp scalar(_value), do: unencodable()
+
+  defp entry({key, value}) do
+    with {:ok, key} <- text(key), {:ok, scalar} <- scalar(value), do: {:ok, {key, scalar}}
+  end
+
+  defp text(value), do: if(Util.safe_text?(value), do: {:ok, value}, else: unencodable())
+
+  defp field(name) when name in @reserved, do: unencodable()
+  defp field(name), do: text(name)
+
+  # The parser reads an integer as `Decimal.new/1` and a float as
+  # `Decimal.from_float/1`; a decimal is written as whichever gives it back.
+  defp decimal(%Decimal{coef: coef, exp: 0} = decimal) when is_integer(coef),
+    do: {:ok, Decimal.to_integer(decimal)}
+
+  defp decimal(%Decimal{coef: coef, exp: exp} = decimal)
+       when is_integer(coef) and abs(exp) <= 400 do
+    with {float, ""} <- decimal |> Decimal.to_string(:normal) |> Float.parse(),
+         true <- Decimal.from_float(float) === decimal do
+      {:ok, float}
+    else
+      _no_float -> unencodable()
+    end
+  rescue
+    ArgumentError -> unencodable()
+  end
+
+  defp decimal(_decimal), do: unencodable()
+
+  defp unencodable, do: {:error, :unencodable}
 
   @doc "Prefixes predicate and preset errors with their stored field."
   @spec at_field({:ok, term()} | errors(), String.t()) :: {:ok, term()} | errors()

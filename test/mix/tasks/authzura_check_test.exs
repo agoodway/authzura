@@ -4,7 +4,7 @@ defmodule Mix.Tasks.Authzura.CheckTest do
   import ExUnit.CaptureIO
   import ExUnit.CaptureLog
 
-  alias Authzura.{HasuraFixture, MixTaskHelpers}
+  alias Authzura.{HasuraFixture, MixTaskHelpers, NativeFixture}
   alias Mix.Tasks.Authzura.Check
 
   @users {"public", "users"}
@@ -134,5 +134,79 @@ defmodule Mix.Tasks.Authzura.CheckTest do
     assert_raise Mix.Error, ~r/--repo/, fn -> Check.run([]) end
     assert_raise Mix.Error, ~r/--repo/, fn -> Check.run(["--bogus", "1"]) end
     assert_raise Mix.Error, ~r/Missing.Repo/, fn -> Check.run(["--repo", "Missing.Repo"]) end
+  end
+
+  describe "--native" do
+    @native_args @args ++ ["--native"]
+
+    defp native_grant(columns),
+      do: %{table: @articles, operation: :select, columns: columns, row_limit: 5}
+
+    test "a clean native policy prints 0 denied and exits 0" do
+      NativeFixture.system_role(Repo, "reader", [native_grant(["id", "title"])])
+
+      assert {:ok, output} = run(@native_args)
+      assert output =~ "1 tables, 1 select permissions, 0 functions, 0 denied, 0 warnings"
+    end
+
+    test "a permission naming a missing column exits 1 and names the role, not its id" do
+      id = NativeFixture.system_role(Repo, "reader", [native_grant(["id", "nonexistent"])])
+
+      assert {{:shutdown, 1}, output} = run(@native_args)
+      assert output =~ ~r/^deny reader public\.articles select .*nonexistent/m
+      refute output =~ id
+      assert output =~ "1 denied"
+    end
+
+    test "a denied write exits 1 and is counted, although it is only a warning" do
+      NativeFixture.system_role(Repo, "reader", [
+        %{
+          table: {"public", "opaque_values"},
+          operation: :update,
+          columns: ["label"],
+          presets: %{"v" => 1, "set" => %{"spot" => %{"session" => "point"}}}
+        }
+      ])
+
+      assert {{:shutdown, 1}, output} = run(@native_args)
+      assert output =~ ~r/^warning reader public\.opaque_values update /m
+      assert output =~ "0 denied, 1 warnings, 1 writes denied"
+    end
+
+    test "--strict still passes a clean native policy" do
+      NativeFixture.system_role(Repo, "reader", [native_grant(["id"])])
+      assert {:ok, _output} = run(@native_args ++ ["--strict"])
+    end
+
+    test "an uninstalled --prefix fails with the bounded kind" do
+      assert {{:shutdown, 1}, output} = run(@native_args ++ ["--prefix", "not_installed"])
+      assert output =~ "load failed: :native_schema_not_installed"
+    end
+
+    test "options of the other source are usage errors" do
+      for flags <- [
+            ["--prefix", "authzura"],
+            ["--native", "--source", "x"],
+            ["--native", "--metadata-repo", "Authzura.Test.OtherRepo"]
+          ] do
+        assert_raise Mix.Error, ~r/invalid arguments|only with|cannot be combined/, fn ->
+          Check.run(@args ++ flags)
+        end
+      end
+    end
+
+    test "a native load failure hints at the native migration and --prefix" do
+      assert {{:shutdown, 1}, output} = run(@native_args ++ ["--prefix", "not_installed"])
+      assert output =~ "native migration"
+      assert output =~ "--prefix"
+      refute output =~ "hdb_catalog"
+    end
+
+    test "without --native the Hasura metadata is read as before" do
+      NativeFixture.system_role(Repo, "reader", [native_grant(["nonexistent"])])
+      put_metadata!([clean()])
+      assert {:ok, output} = run(@args)
+      assert output =~ "0 denied"
+    end
   end
 end

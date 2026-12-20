@@ -33,6 +33,7 @@ defmodule Authzura.Parity.Fixture do
   @view {"public", "published_articles"}
   @audit_users {"audit", "users"}
   @events {"audit", "article_events"}
+  @search {"public", "search_comments"}
 
   @tracked FixtureSchema.tracked_refs()
 
@@ -170,6 +171,68 @@ defmodule Authzura.Parity.Fixture do
   end
 
   @doc """
+  `metadata` with `public.search_comments` tracked and granted to `comment_writer`.
+  Kept out of `metadata/0` because the parity guard refuses a source that holds
+  functions.
+  """
+  @spec with_function_grant(map()) :: map()
+  def with_function_grant(metadata) do
+    grant = HasuraFixture.function_grants(@search, ["comment_writer"])
+
+    update_in(
+      metadata,
+      ["sources", Access.at(0)],
+      &Map.put(&1, "functions", HasuraFixture.json([grant]))
+    )
+  end
+
+  @doc """
+  `metadata` with a `full` role on `articles`, whose permissions set every field
+  the parity roles leave unset: aggregations, root fields, presets and
+  `backend_only`.
+  """
+  @spec with_full_role(map()) :: map()
+  def with_full_role(metadata) do
+    owned = %{"author_id" => %{"_eq" => "x-hasura-USER-id"}}
+
+    full = %{
+      "select_permissions" => %{
+        columns: ["title", "id"],
+        filter: owned,
+        limit: 7,
+        allow_aggregations: true,
+        query_root_fields: ["select", "select_aggregate"]
+      },
+      "insert_permissions" => %{
+        columns: "*",
+        check: owned,
+        set: %{"author_id" => "X-Hasura-User-Id", "title" => "new", "assignees" => %{"a" => 1.5}},
+        backend_only: true
+      },
+      "update_permissions" => %{
+        columns: ["title"],
+        filter: owned,
+        check: %{"title" => %{"_neq" => "x"}},
+        set: %{"is_published" => false}
+      },
+      "delete_permissions" => %{filter: owned, backend_only: true}
+    }
+
+    update_in(metadata, ["sources", Access.at(0), "tables"], fn tables ->
+      Enum.map(tables, &add_full(&1, full))
+    end)
+  end
+
+  defp add_full(%{"table" => %{"name" => "articles"}} = table, full) do
+    Enum.reduce(full, table, fn {section, permission}, table ->
+      grant = HasuraFixture.json(%{role: "full", permission: permission})
+      Map.update(table, section, [grant], &[grant | &1])
+    end)
+  end
+
+  defp add_full(table, _full), do: table
+
+  @doc """
   `_is_null` on a `json` column: Hasura v2.51.6 rejects it as inconsistent
   metadata ("JSON column can not be part of boolean expression"), and
   Authzura denies it at load with a `:deny` diagnostic. Kept out of
@@ -257,7 +320,8 @@ defmodule Authzura.Parity.Fixture do
             check: %{"body" => %{"_neq" => "blocked"}}
           }
         }
-      ]
+      ],
+      delete_permissions: [%{role: "comment_writer", permission: %{filter: owned}}]
     }
   end
 

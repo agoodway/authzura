@@ -31,11 +31,12 @@ defmodule Authzura.Sources.Hasura.Dump do
   folders and in the directory itself (`.source.json.authzura-tmp`). It
   deletes no other file, and reports each as `deleted: <path>`. It first makes sure an earlier dump of the same
   source wrote the directory: `source.json` must hold the source's name, or,
-  when there is none, the two folders must hold no `.json` file.
+  when there is none, the two folders must hold no `.json` file; and there must
+  be no `roles.json`, the file of a native dump.
 
   `check/3` compares the directory with the database and writes nothing. Both
-  only read the database. Neither follows a symbolic link at `tables`,
-  `functions` or the path of a file it writes: they refuse it.
+  only read the database. Neither follows a symbolic link at the directory
+  itself, `tables`, `functions` or the path of a file it writes: they refuse it.
 
   Each file is written under a temporary name and renamed, so no file is ever
   half written. A write that fails can leave a partial dump, which `check/3`
@@ -71,8 +72,8 @@ defmodule Authzura.Sources.Hasura.Dump do
     * `Authzura.Sources.Hasura.Catalog.Error` - the catalog cannot be read
     * `:no_directory` - the directory is `""`
     * `{:not_a_dump, dir}` - `write/3` only: `dir/source.json` names another
-      source, or there is no `source.json` and `tables/` or `functions/` holds a
-      `.json` file
+      source, there is no `source.json` and `tables/` or `functions/` holds a
+      `.json` file, or there is a `roles.json`
     * `{:unsafe_path, path}` - `path` is a symbolic link, or not the plain
       file or folder it must be
     * `{:database, kind, line}` - a database failure's bounded kind, and a
@@ -106,21 +107,16 @@ defmodule Authzura.Sources.Hasura.Dump do
       unique!: 4
     ]
 
+  alias Authzura.Dump.Files
   alias Authzura.Sources.Hasura.{Apply, Catalog, Metadata, MigrationRunner, Normalize, Secrets}
   alias Authzura.Sources.Hasura.Normalize.{Parse, Sections, Source, Table}
   alias Authzura.Store
-  alias Authzura.Util
 
   # The folders `write/3` owns: each source section dumped one file per entry,
   # and the key that names the entry.
   @sections [{"tables", "table"}, {"functions", "function"}]
 
   @source_file "source.json"
-
-  # Ends the name a file has until it is whole.
-  @partial ".authzura-tmp"
-
-  @name ~r/\A[A-Za-z0-9_]+\z/
 
   @typedoc "Why a dump or a check was refused or failed; see the moduledoc."
   @type error ::
@@ -164,27 +160,11 @@ defmodule Authzura.Sources.Hasura.Dump do
   @spec write(module(), Path.t(), keyword()) :: {:ok, non_neg_integer()} | {:error, error()}
   def write(repo, dir, opts \\ []) do
     with_files(repo, dir, opts, fn files, present, %{source_name: source, output: output} ->
-      if dump_of?(dir, source, present),
-        do: replace!(dir, files, present -- paths(files), output),
-        else: {:error, {:not_a_dump, dir}}
+      Files.replace(dir, files, present, output, {@source_file, &named?(&1, source)})
     end)
   end
 
-  # Stale files go first: on a file system that ignores letter case, a stale
-  # name may be the same file as a current one. Then `source.json`: it marks
-  # what a failed write leaves as a dump the next run may complete.
-  defp replace!(dir, files, stale, output) do
-    Enum.each(stale, fn path ->
-      dir |> Path.join(path) |> File.rm!()
-      output.("deleted: " <> path)
-    end)
-
-    files
-    |> Enum.sort_by(fn {path, _json} -> path != @source_file end)
-    |> Enum.each(fn {path, json} -> put!(Path.join(dir, path), json) end)
-
-    {:ok, length(files)}
-  end
+  defp named?(json, source), do: match?({:ok, %{"name" => ^source}}, Jason.decode(json))
 
   @doc """
   Compares `dir` with the metadata `repo` stores, writing nothing. `:stale`
@@ -196,21 +176,17 @@ defmodule Authzura.Sources.Hasura.Dump do
   """
   @spec check(module(), Path.t(), keyword()) :: :ok | {:stale, [Path.t()]} | {:error, error()}
   def check(repo, dir, opts \\ []) do
-    with_files(repo, dir, opts, fn files, present, _opts ->
-      outdated = for {path, json} <- files, read(dir, path) != IO.iodata_to_binary(json), do: path
-
-      case outdated ++ (present -- paths(files)) do
-        [] -> :ok
-        stale -> {:stale, Enum.sort(stale)}
-      end
-    end)
+    with_files(repo, dir, opts, fn files, present, _opts -> Files.stale(dir, files, present) end)
   end
 
   # Runs `work` with the files to hold, the paths `present/2` finds and the
   # options, once nothing is refused.
   defp with_files(_repo, "", _opts, _work), do: {:error, :no_directory}
 
-  defp with_files(repo, dir, opts, work) do
+  defp with_files(repo, dir, opts, work),
+    do: Files.guarded(fn -> read_files(repo, dir, opts, work) end)
+
+  defp read_files(repo, dir, opts, work) do
     opts =
       opts
       |> Keyword.validate!(source_name: MigrationRunner.source_name(), output: &IO.puts/1)
@@ -219,18 +195,12 @@ defmodule Authzura.Sources.Hasura.Dump do
     with {:ok, baseline} <- Apply.guarded(fn -> Catalog.baseline(repo) end),
          {:ok, document} <- stored(baseline),
          {:ok, files} <- files(document, opts.source_name),
-         :ok <-
-           Util.first_error(@sections, fn {folder, _key} -> plain(dir, folder, :directory) end),
-         :ok <- Util.first_error(paths(files), &plain(dir, &1, :regular)) do
+         folders = Enum.map(@sections, &elem(&1, 0)),
+         :ok <- Files.plain_paths(dir, folders, Files.paths(files)) do
       document |> uncovered(opts.source_name) |> Enum.each(&opts.output.("not covered: " <> &1))
-      present = present(dir, "") ++ Enum.flat_map(@sections, &present(dir, elem(&1, 0)))
-      work.(files, Enum.sort(present), opts)
+      work.(files, Files.present(dir, folders), opts)
     end
-  rescue
-    error in [File.Error, File.RenameError] -> {:error, error}
   end
-
-  defp paths(files), do: Enum.map(files, &elem(&1, 0))
 
   defp stored(%{document: nil}), do: {:error, :no_metadata}
   defp stored(%{document: document}), do: {:ok, document}
@@ -283,7 +253,7 @@ defmodule Authzura.Sources.Hasura.Dump do
 
     [{@source_file, entry} | entries]
     |> Enum.sort_by(&elem(&1, 0))
-    |> Enum.map(fn {file, entry} -> {file, json(entry)} end)
+    |> Enum.map(fn {file, entry} -> {file, Files.json(entry)} end)
   end
 
   defp section_files!(entries, path, section, key) do
@@ -306,7 +276,7 @@ defmodule Authzura.Sources.Hasura.Dump do
     %{"schema" => schema, "name" => name} =
       entry |> object!(path) |> required!(key, path, &qualified!/2)
 
-    unless Enum.all?([schema, name], &Regex.match?(@name, &1)),
+    unless Enum.all?([schema, name], &Files.name?/1),
       do: refuse_name!(entry, key, path, "may hold only ASCII letters, digits and _")
 
     label = Metadata.label({schema, name})
@@ -326,63 +296,4 @@ defmodule Authzura.Sources.Hasura.Dump do
 
   # `Source.parse!/2` has read the entry.
   defp known_entry!("function", entry, path), do: Source.known_function!(entry, path)
-
-  defp json(entry),
-    do: [entry |> Util.sort_keys() |> Jason.encode_to_iodata!(pretty: true), "\n"]
-
-  # The directory. The bang functions raise `File.Error` and
-  # `File.RenameError`, which `with_files/4` returns.
-
-  # `:ok` when `path` is missing or of `type` itself, not through a link.
-  defp plain(dir, path, type) do
-    path = Path.join(dir, path)
-
-    case unless_missing(fn -> File.lstat!(path).type end) do
-      found when found in [nil, type] -> :ok
-      _other -> {:error, {:unsafe_path, path}}
-    end
-  end
-
-  # Whether `dir` is a dump of `source`, or holds nothing a write would
-  # delete or overwrite but what an interrupted one left.
-  defp dump_of?(dir, source, present) do
-    case read(dir, @source_file) do
-      nil -> Enum.all?(present, &String.ends_with?(&1, @partial))
-      json -> match?({:ok, %{"name" => ^source}}, Jason.decode(json))
-    end
-  end
-
-  # The files and links a dump owns directly inside `folder`: those with a
-  # `.json` name in any letter case, except in `dir` itself (`""`), and those
-  # an interrupted write left.
-  defp present(dir, folder) do
-    path = Path.join(dir, folder)
-
-    for name <- unless_missing(fn -> File.ls!(path) end) || [],
-        String.ends_with?(name, @partial) or (folder != "" and json?(name)),
-        File.lstat!(Path.join(path, name)).type in [:regular, :symlink],
-        do: Path.join(folder, name)
-  end
-
-  defp json?(name), do: name |> String.downcase() |> String.ends_with?(".json")
-
-  defp read(dir, path), do: unless_missing(fn -> dir |> Path.join(path) |> File.read!() end)
-
-  # The result of `fun`, or `nil` when its path does not exist.
-  defp unless_missing(fun) do
-    fun.()
-  rescue
-    error in File.Error ->
-      if error.reason == :enoent, do: nil, else: reraise(error, __STACKTRACE__)
-  end
-
-  # A file appears whole or not at all: it is written under another name in
-  # its folder, which must not exist, and renamed.
-  defp put!(path, json) do
-    folder = Path.dirname(path)
-    partial = Path.join(folder, "." <> Path.basename(path) <> @partial)
-    File.mkdir_p!(folder)
-    File.write!(partial, json, [:exclusive])
-    File.rename!(partial, path)
-  end
 end

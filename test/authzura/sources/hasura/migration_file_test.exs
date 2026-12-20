@@ -121,6 +121,18 @@ defmodule Authzura.Sources.Hasura.MigrationFileTest do
       assert literal(source, :transition) == @change
     end
 
+    test "writes one more line after the call, inside change/0" do
+      opts = [helpers: :native, source: [prefix: "policy"], then: "check(a: 1)"]
+      source = text(:change, @change, opts)
+
+      assert {:__block__, _, [_use, {:def, _, [_head, [do: body]]}]} =
+               Code.string_to_quoted!(source)
+
+      assert {:__block__, _, [{:transition, _, [_steps, [prefix: "policy"]]}, check]} = body
+      assert {:check, _, [[a: 1]]} = check
+      assert formatted(source) =~ ~r/\n  check\(a: 1\)\nend\z/
+    end
+
     test "puts a comment above change/0" do
       source = text(:change, @change, comment: "Fill in to:.")
 

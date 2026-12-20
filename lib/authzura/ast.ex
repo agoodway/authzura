@@ -66,7 +66,21 @@ defmodule Authzura.AST do
   def comparisons({:compare, _column, _op, _value} = node), do: [node]
   def comparisons(node), do: node |> children() |> Enum.flat_map(&comparisons/1)
 
-  # Traversal lives here: a new node shape needs one `children/1` clause.
+  @doc "Replaces the operand of every comparison in the filter with `fun` of it."
+  @spec map_operands(t(), (value() -> value())) :: t()
+  def map_operands({:compare, column, op, operand}, fun),
+    do: {:compare, column, op, fun.(operand)}
+
+  def map_operands({:not, child}, fun), do: {:not, map_operands(child, fun)}
+
+  def map_operands({scope, name, child}, fun) when scope in [:relationship, :exists],
+    do: {scope, name, map_operands(child, fun)}
+
+  def map_operands({group, children}, fun) when group in [:and, :or],
+    do: {group, Enum.map(children, &map_operands(&1, fun))}
+
+  # Traversal lives here: a new node shape needs one `children/1` clause and
+  # one `map_operands/2` clause.
   defp children({:compare, _column, _op, _value}), do: []
   defp children({:not, child}), do: [child]
   defp children({:relationship, _name, child}), do: [child]

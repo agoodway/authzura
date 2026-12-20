@@ -459,9 +459,10 @@ defmodule Authzura do
     do: authorize_function(session, function_ref, opts) == :ok
 
   @doc """
-  Returns the roles granted execute on the tracked function `function_ref`,
-  sorted: `{:ok, ["editor", "user"]}`. The admin role is not listed, as it may
-  execute any tracked function.
+  Returns the names of the roles granted execute on the tracked function
+  `function_ref`, sorted: `{:ok, ["editor", "user"]}`. The admin role is not
+  listed, as it may execute any tracked function, and neither is a native
+  tenant role, which cannot be granted one.
 
   An untracked function and a malformed reference are `{:error, :forbidden}`,
   as an unknown table is; an instance not yet loaded or out of date is

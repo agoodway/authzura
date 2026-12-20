@@ -879,6 +879,18 @@ defmodule Authzura.Sources.Hasura.DumpTest do
       end
     end
 
+    test "refuses a directory that is a symbolic link or holds a native dump", %{tmp_dir: tmp} do
+      target = Path.join(tmp, "metadata")
+      link = Path.join(tmp, "link")
+      put_file!(target, "roles.json", "{}")
+      File.ln_s!(target, link)
+      store!(document())
+
+      assert write(link) == {:error, {:unsafe_path, link}}
+      assert write(target) == {:error, {:not_a_dump, target}}
+      assert File.ls!(target) == ["roles.json"]
+    end
+
     test "deletes a stale symbolic link, never its target", %{tmp_dir: tmp} do
       dir = Path.join(tmp, "metadata")
       target = put_file!(tmp, "outside/kept.json", "kept")

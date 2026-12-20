@@ -58,6 +58,10 @@ narrowed because Authzura cannot enforce it.
 | `mix authzura.metadata.apply`   | writes a Hasura metadata directory to the database       |
 | `mix authzura.metadata.dump`    | writes the stored metadata to JSON files for review      |
 | `mix authzura.metadata.convert` | turns the metadata into a baseline Ecto migration        |
+| `mix authzura.native.convert`   | turns the rules into a native migration, with a check    |
+
+To leave the Hasura source for native rules, see
+[Moving from the Hasura source](native.md#moving-from-the-hasura-source).
 
 - [Applying metadata](metadata-apply.md): flags, output, privileges and releases.
 - [Metadata migrations](metadata-migrations.md): change permissions from Ecto

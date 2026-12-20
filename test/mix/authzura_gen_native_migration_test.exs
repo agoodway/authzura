@@ -121,4 +121,74 @@ defmodule Mix.Tasks.Authzura.Gen.NativeMigrationTest do
     assert project.issues != []
     assert [] = MigrationHelpers.created_migrations(project)
   end
+
+  describe "functions" do
+    @function {"public", "search"}
+
+    setup %{id: id} do
+      {:ok, _} =
+        Repo.transaction(fn ->
+          Repo.query!("SET LOCAL authzura.system_write = 'on'", [], log: false)
+
+          Repo.query!("INSERT INTO authzura.tracked_functions VALUES ('public','search')", [],
+            log: false
+          )
+
+          Repo.query!(
+            "INSERT INTO authzura.function_permissions VALUES ('public','search',$1::text::uuid)",
+            [id],
+            log: false
+          )
+        end)
+
+      :ok
+    end
+
+    test "--function and --function-permission copy the stored rows into both steps" do
+      project =
+        generate(["--function", "public.search", "--function-permission", "public.search:reader"])
+
+      assert [{_, body}] = MigrationHelpers.created_migrations(project)
+      assert body =~ "{:tracked_function, {\"public\", \"search\"}}"
+      assert body =~ "{:function_permission, {\"public\", \"search\"}, \"reader\"}"
+      refute body =~ "from: :absent"
+
+      before = {
+        Runner.fetch(Repo, {:tracked_function, @function}),
+        Runner.fetch(Repo, {:function_permission, @function, "reader"})
+      }
+
+      migration = MigrationHelpers.compile_created!(project, Repo)
+      assert :ok = MigrationHelpers.up(Repo, migration)
+
+      assert before ==
+               {Runner.fetch(Repo, {:tracked_function, @function}),
+                Runner.fetch(Repo, {:function_permission, @function, "reader"})}
+    end
+
+    test "--drop with --function drops its grants first and rolls back" do
+      project = generate(["--function", "public.search", "--drop"])
+      assert [{_, body}] = MigrationHelpers.created_migrations(project)
+      assert [_, rest] = String.split(body, ":function_permission")
+      assert rest =~ ":tracked_function"
+
+      migration = MigrationHelpers.compile_created!(project, Repo)
+      assert :ok = MigrationHelpers.up(Repo, migration)
+      assert :absent = Runner.fetch(Repo, {:tracked_function, @function})
+      assert :absent = Runner.fetch(Repo, {:function_permission, @function, "reader"})
+      assert :ok = MigrationHelpers.down(Repo, migration)
+      assert %{} = Runner.fetch(Repo, {:tracked_function, @function})
+      assert %{} = Runner.fetch(Repo, {:function_permission, @function, "reader"})
+    end
+
+    test "malformed function addresses are refused" do
+      for {flag, value} <- [
+            {"--function", "search"},
+            {"--function-permission", "public.search"},
+            {"--function-permission", "public.search:"}
+          ] do
+        assert_raise Mix.Error, fn -> generate([flag, value]) end
+      end
+    end
+  end
 end

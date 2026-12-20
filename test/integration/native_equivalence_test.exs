@@ -1,20 +1,22 @@
 defmodule Authzura.Integration.NativeEquivalenceTest do
   use Authzura.CommittedCase
 
-  alias Authzura.{HasuraFixture, NativeFixture, Telemetry}
+  alias Authzura.{Convert, HasuraFixture, Telemetry}
+  alias Authzura.Native.Migration.Runner
   alias Authzura.Parity.Fixture
   alias Authzura.Sources.Native
-  alias Authzura.Test.Schemas.Article
+  alias Authzura.Test.Schemas.{Article, Comment, User}
 
   @hasura Module.concat(__MODULE__, HasuraPolicy)
   @native Module.concat(__MODULE__, NativePolicy)
-  @articles {"public", "articles"}
-  @comments {"public", "comments"}
+  @function {"public", "search_comments"}
+  @roles ~w(author published lim comment_writer everyone unknown)
 
   setup do
     Fixture.seed!(Repo)
-    HasuraFixture.put_metadata!(Repo, Fixture.metadata())
-    install_roles()
+    document = Fixture.metadata() |> Fixture.with_full_role() |> Fixture.with_function_grant()
+    HasuraFixture.put_metadata!(Repo, document)
+    roles = convert!()
 
     start_supervised!(
       {Authzura,
@@ -27,40 +29,15 @@ defmodule Authzura.Integration.NativeEquivalenceTest do
     )
 
     for instance <- [@hasura, @native], do: assert(:ok = Authzura.reload(instance))
-    :ok
+    %{converted: roles}
   end
 
-  defp install_roles do
-    article = %{table: @articles, operation: :select, columns: Fixture.article_columns()}
-    owned = %{"v" => 1, "where" => %{"author_id" => %{"eq" => %{"session" => "user-id"}}}}
-
-    NativeFixture.system_role(Repo, "author", [
-      Map.put(article, :filter, owned),
-      %{table: @comments, operation: :select, columns: ~w(id article_id body), filter: owned}
-    ])
-
-    NativeFixture.system_role(Repo, "lim", [
-      %{table: @articles, operation: :select, columns: ~w(id title), row_limit: 2}
-    ])
-
-    NativeFixture.system_role(Repo, "published", [
-      Map.put(article, :filter, %{"v" => 1, "where" => %{"is_published" => %{"eq" => true}}})
-    ])
-
-    {:ok, _} =
-      Repo.transaction(fn ->
-        Repo.query!("SET LOCAL authzura.system_write = 'on'")
-
-        Repo.query!(
-          """
-          INSERT INTO authzura.relationships VALUES
-            ('public', 'articles', 'comments', 'array', 'public', 'comments', '{id}', '{article_id}')
-          """,
-          [],
-          log: false,
-          telemetry_event: nil
-        )
-      end)
+  # The native rules are the Hasura rules, converted the way a migration does.
+  # Returns the converted roles.
+  defp convert! do
+    assert {:ok, %{steps: steps}} = Convert.steps(Repo, [])
+    assert {:ok, :ok} = Repo.transaction(fn -> Runner.run(Repo, steps, :up) end)
+    for {{:role, name}, _step} <- steps, do: name
   end
 
   defp same(role, read) do
@@ -113,5 +90,68 @@ defmodule Authzura.Integration.NativeEquivalenceTest do
     for id <- [3, 999] do
       assert {:ok, nil} = same("author", &Authzura.get(Article, &1, id, instance: &2))
     end
+  end
+
+  defp session(role), do: HasuraFixture.session!(role, %{"x-hasura-user-id" => "1"})
+
+  # Hasura lists columns in the order of the permission, native in sorted order;
+  # the allowed set is what must agree.
+  defp write_scope(schema \\ Comment, role, operation, instance) do
+    case Authzura.write_scope(schema, session(role), operation, instance: instance) do
+      {:ok, scope} -> {:ok, %{scope | columns: Enum.sort(scope.columns)}}
+      error -> classify(error)
+    end
+  end
+
+  # The permission without its role, which the native source keys by id.
+  defp described({:ok, %{columns: columns} = permission}),
+    do: {:ok, %{permission | role: nil, columns: Enum.sort(columns)}}
+
+  defp described(result), do: result
+
+  test "every converted role reads, describes and writes the same on every table", %{
+    converted: roles
+  } do
+    assert Enum.count_until(roles, 40) == 40 and "full" in roles
+
+    granted =
+      for role <- roles, schema <- [Article, Comment, User] do
+        query = from(row in schema, order_by: row.id)
+        read = same(role, &Authzura.all(query, &1, instance: &2))
+        for id <- 1..4, do: same(role, &Authzura.get(schema, &1, id, instance: &2))
+        permission = same(role, &(&1 |> Authzura.permission(schema, instance: &2) |> described()))
+
+        writes =
+          for operation <- [:insert, :update, :delete] do
+            native = write_scope(schema, role, operation, @native)
+            assert native == write_scope(schema, role, operation, @hasura)
+            native
+          end
+
+        for {:ok, _granted} <- [read, permission | writes], do: {role, schema}
+      end
+
+    assert {"full", Article} in List.flatten(granted)
+  end
+
+  test "write scopes agree for insert, update and delete on comments, granted and refused" do
+    for role <- @roles, operation <- [:insert, :update, :delete] do
+      assert write_scope(role, operation, @native) == write_scope(role, operation, @hasura)
+    end
+
+    for operation <- [:insert, :update, :delete] do
+      assert {:ok, _scope} = write_scope("comment_writer", operation, @native)
+      assert {:error, :forbidden} = write_scope("author", operation, @native)
+    end
+  end
+
+  test "function grants agree for every role, with one role allowed and one refused" do
+    for role <- @roles do
+      assert Authzura.function_allowed?(session(role), @function, instance: @native) ==
+               Authzura.function_allowed?(session(role), @function, instance: @hasura)
+    end
+
+    assert Authzura.function_allowed?(session("comment_writer"), @function, instance: @native)
+    refute Authzura.function_allowed?(session("author"), @function, instance: @native)
   end
 end

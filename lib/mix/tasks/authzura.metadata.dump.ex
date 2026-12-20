@@ -18,7 +18,8 @@ defmodule Mix.Tasks.Authzura.Metadata.Dump do
   `.authzura-tmp` file an interrupted run left there or in `--dir`
   (`.source.json.authzura-tmp`). No other file is touched. It refuses to write
   when `source.json` names another source, or when there is no `source.json`
-  and `tables/` or `functions/` holds a `.json` file. `--check` deletes
+  and `tables/` or `functions/` holds a `.json` file, or when the directory
+  holds a `roles.json`, the file of a native dump. `--check` deletes
   nothing and reports those files as stale.
 
   The files cover one source. A run names every other source, and every other
@@ -77,20 +78,9 @@ defmodule Mix.Tasks.Authzura.Metadata.Dump do
     source = MixTask.source(opts)
     dump = if opts[:check], do: &Dump.check/3, else: &Dump.write/3
 
-    repo |> dump.(opts[:dir], source_name: source, output: &MixTask.print/1) |> finish(source)
-  end
-
-  defp finish({:ok, count}, _source), do: MixTask.print("dumped #{count} files")
-  defp finish(:ok, _source), do: MixTask.print("unchanged")
-
-  defp finish({:stale, paths}, _source) do
-    Enum.each(paths, &MixTask.print("stale: " <> &1))
-    exit({:shutdown, 1})
-  end
-
-  defp finish({:error, error}, source) do
-    error |> line(source) |> MixTask.print()
-    exit({:shutdown, 1})
+    repo
+    |> dump.(opts[:dir], source_name: source, output: &MixTask.print/1)
+    |> MixTask.finish_dump(&line(&1, source))
   end
 
   defp line(:no_metadata, _source), do: "refused: the database stores no metadata"
@@ -98,21 +88,14 @@ defmodule Mix.Tasks.Authzura.Metadata.Dump do
   defp line(:source_not_found, source),
     do: "refused: no source named #{inspect(source)} in the stored metadata"
 
-  defp line(:no_directory, _source), do: "refused: --dir is empty"
-
   defp line({:not_a_dump, dir}, source) do
     "refused: #{dir} is not a dump of source #{inspect(source)}: its source.json names " <>
-      "another source, or it has no source.json and tables/ or functions/ holds .json files; " <>
+      "another source, it has no source.json and tables/ or functions/ holds .json files, or " <>
+      "it holds a native dump's roles.json; " <>
       "use an empty directory, or the one that holds its source.json"
   end
 
-  defp line({:unsafe_path, path}, _source),
-    do: "refused: #{path} is a symbolic link, or not a plain file or folder"
-
   defp line({:database, _kind, line}, _source), do: line
-
-  defp line(%struct{} = error, _source) when struct in [File.Error, File.RenameError],
-    do: "failed: " <> Exception.message(error)
 
   defp line(error, _source), do: "refused: " <> Exception.message(error)
 end

@@ -9,11 +9,33 @@ defmodule Authzura.Sources.Native.FilterTest do
   @status %Column{name: "status", pg_type: "text", base_kind: :text, ecto_type: :string}
   @id %Column{name: "id", pg_type: "int2", base_kind: :integer, ecto_type: :integer}
   @data %Column{name: "data", pg_type: "jsonb", base_kind: :jsonb, ecto_type: :map}
+  @num %Column{name: "num", pg_type: "numeric", base_kind: :numeric, ecto_type: :decimal}
+  @day %Column{name: "day", pg_type: "date", base_kind: :date, ecto_type: :date}
+  @naive %Column{
+    name: "naive",
+    pg_type: "timestamp",
+    base_kind: :timestamp,
+    ecto_type: :naive_datetime_usec
+  }
+  @zoned %Column{
+    name: "zoned",
+    pg_type: "timestamptz",
+    base_kind: :timestamptz,
+    ecto_type: :utc_datetime_usec
+  }
   @org %Relationship{name: "org", kind: :object, target: @orgs, mapping: [{"id", "id"}]}
   @table %Table{
     schema: "public",
     name: "articles",
-    columns: %{"status" => @status, "id" => @id, "data" => @data},
+    columns: %{
+      "status" => @status,
+      "id" => @id,
+      "data" => @data,
+      "num" => @num,
+      "day" => @day,
+      "naive" => @naive,
+      "zoned" => @zoned
+    },
     relationships: %{"org" => @org}
   }
   @ctx %{
@@ -211,5 +233,210 @@ defmodule Authzura.Sources.Native.FilterTest do
 
     assert {:error, [{["oops"], {:unknown_field, "oops"}}]} =
              Filter.parse_presets(%{"v" => 1, "set" => %{"oops" => 1}}, @ctx)
+  end
+
+  describe "encode/1" do
+    @text_ops [
+      :eq,
+      :neq,
+      :gt,
+      :gte,
+      :lt,
+      :lte,
+      :like,
+      :nlike,
+      :ilike,
+      :nilike,
+      :regex,
+      :nregex,
+      :iregex,
+      :niregex,
+      :similar,
+      :nsimilar
+    ]
+
+    defp one_of_each do
+      scalar = for op <- @text_ops, do: {:compare, "status", op, {:literal, "a*"}}
+      lists = for op <- [:in, :nin], do: {:compare, "status", op, {:literal, ["a", "b"]}}
+      nulls = for bool <- [true, false], do: {:compare, "status", :is_null, {:literal, bool}}
+
+      json =
+        for {op, value} <- [
+              {:contains, %{"a" => 1}},
+              {:contained_in, %{"a" => 1}},
+              {:has_key, "a"},
+              {:has_keys_any, ["a"]},
+              {:has_keys_all, ["a"]}
+            ],
+            do: {:compare, "data", op, {:literal, value}}
+
+      eq = {:compare, "id", :eq, {:literal, 1}}
+
+      scalar ++
+        lists ++
+        nulls ++
+        json ++
+        [
+          eq,
+          {:and, [eq, {:compare, "id", :gt, {:session, "x-hasura-user-id"}}]},
+          {:or, [eq]},
+          {:and, []},
+          {:or, []},
+          {:not, eq},
+          {:relationship, "org", {:compare, "id", :eq, {:literal, 2}}},
+          {:exists, @orgs, {:not, {:compare, "id", :eq, {:session, "x-hasura-user-id"}}}}
+        ]
+    end
+
+    defp round_trip(ast) do
+      assert {:ok, %{"v" => 1, "where" => _} = doc} = Filter.encode(ast)
+      doc |> Jason.encode!() |> Jason.decode!() |> Filter.parse(:system, @ctx)
+    end
+
+    test "every operator encodes to a document that parses back to the same tree" do
+      for ast <- one_of_each() do
+        assert {:ok, ^ast} = round_trip(ast)
+      end
+    end
+
+    test "a session variable is written in bare form" do
+      ast = {:compare, "id", :eq, {:session, "x-hasura-org-id"}}
+
+      assert {:ok, %{"v" => 1, "where" => %{"id" => %{"eq" => %{"session" => "org-id"}}}}} =
+               Filter.encode(ast)
+
+      assert {:ok, ^ast} = round_trip(ast)
+    end
+
+    test "a session name the parser would change is unencodable" do
+      for name <- ["x-hasura-", "x-authzura-id", "X-Hasura-Id", "x-hasura-x-hasura-id", "id"] do
+        assert {:error, :unencodable} = Filter.encode({:compare, "id", :eq, {:session, name}})
+      end
+    end
+
+    test "a map literal is wrapped so it cannot be read as a tag" do
+      ast = {:compare, "data", :contains, {:literal, %{"session" => "x"}}}
+
+      assert {:ok, %{"where" => %{"data" => %{"cs" => %{"literal" => %{"session" => "x"}}}}}} =
+               Filter.encode(ast)
+
+      assert {:ok, ^ast} = round_trip(ast)
+    end
+
+    test "null literals round trip" do
+      ast = {:compare, "status", :eq, {:literal, nil}}
+      assert {:ok, ^ast} = round_trip(ast)
+    end
+
+    test "numeric, date, timestamp and timestamptz literals, alone and in an `in` list, survive the JSON round trip" do
+      cases = [
+        {"num", [Decimal.new(5), Decimal.new("1.5"), Decimal.new("-0.25")]},
+        {"day", [~D[2024-02-29]]},
+        {"naive", [~N[2024-01-02 03:04:05.000000], ~N[2024-01-02 03:04:05.123456]]},
+        {"zoned", [~U[2024-01-02 03:04:05.000000Z], ~U[2024-01-02 03:04:05.123456Z]]}
+      ]
+
+      for {column, values} <- cases, value <- values do
+        literal = {:compare, column, :eq, {:literal, value}}
+        assert {:ok, ^literal} = round_trip(literal)
+      end
+
+      for {column, values} <- cases do
+        list = {:compare, column, :in, {:literal, values}}
+        assert {:ok, ^list} = round_trip(list)
+      end
+    end
+
+    test "a numeric literal that no JSON number reads back to is unencodable" do
+      for precise <- [Decimal.new("0.1000000000000000055511151231257827"), Decimal.new("1.50")] do
+        assert {:error, :unencodable} = Filter.encode({:compare, "num", :eq, {:literal, precise}})
+      end
+    end
+
+    test "a name, key or string that is not valid text is unencodable" do
+      for bad <- [<<97, 0>>, <<255>>] do
+        for ast <- [
+              {:compare, bad, :eq, {:literal, 1}},
+              {:relationship, bad, {:and, []}},
+              {:exists, {bad, "orgs"}, {:and, []}},
+              {:exists, {"public", bad}, {:and, []}},
+              {:compare, "status", :eq, {:literal, bad}},
+              {:compare, "data", :contains, {:literal, %{bad => 1}}},
+              {:compare, "data", :contains, {:literal, %{"a" => [bad]}}},
+              {:compare, "id", :eq, {:session, "x-hasura-" <> bad}}
+            ] do
+          assert {:error, :unencodable} = Filter.encode(ast)
+        end
+
+        assert {:error, :unencodable} = Filter.encode_presets(%{bad => {:literal, 1}})
+      end
+    end
+
+    test "a session name is written only when the parser folds it back to itself" do
+      for name <- ["x-hasura-Id", "x-hasura-x-authzura-id", "x-authzura-id", "id"] do
+        assert {:error, :unencodable} = Filter.encode({:compare, "id", :eq, {:session, name}})
+      end
+
+      assert {:ok, %{"where" => %{"id" => %{"eq" => %{"session" => "a-b_c"}}}}} =
+               Filter.encode({:compare, "id", :eq, {:session, "x-hasura-a-b_c"}})
+    end
+
+    test "is_null encodes both truth values" do
+      assert {:ok, %{"where" => %{"status" => %{"is" => nil}}}} =
+               Filter.encode({:compare, "status", :is_null, {:literal, true}})
+
+      assert {:ok, %{"where" => %{"status" => %{"is" => "not.null"}}}} =
+               Filter.encode({:compare, "status", :is_null, {:literal, false}})
+
+      assert {:error, :unencodable} =
+               Filter.encode({:compare, "status", :is_null, {:session, "x-hasura-a"}})
+    end
+
+    test "an unknown node or operator is :unencodable, never a raise" do
+      for ast <- [
+            {:compare, "status", :bogus, {:literal, 1}},
+            {:compare, "status", :eq, {:other, 1}},
+            {:compare, "status", :eq, {:literal, self()}},
+            {:compare, "status", :eq, {:literal, <<255>>}},
+            {:compare, "status", :eq, {:literal, %{a: 1}}},
+            {:compare, :status, :eq, {:literal, 1}},
+            {:compare, "not", :eq, {:literal, 1}},
+            {:compare, "exists", :eq, {:literal, 1}},
+            {:relationship, "and", {:and, []}},
+            {:bogus, 1},
+            {:and, [{:bogus, 1}]},
+            {:exists, :nope, {:and, []}},
+            nil
+          ] do
+        assert {:error, :unencodable} = Filter.encode(ast)
+      end
+    end
+  end
+
+  describe "encode_presets/1" do
+    test "round-trips literals and session values, and gives nil for %{}" do
+      presets = %{
+        "status" => {:literal, "published"},
+        "id" => {:session, "x-hasura-user-id"},
+        "num" => {:literal, Decimal.new("2.5")},
+        "day" => {:literal, ~D[2024-01-02]},
+        "data" => {:literal, %{"a" => 1}},
+        "zoned" => {:literal, ~U[2024-01-02 03:04:05.000000Z]},
+        "naive" => {:literal, ~N[2024-01-02 03:04:05.000000]}
+      }
+
+      assert {:ok, %{"v" => 1, "set" => %{"id" => %{"session" => "user-id"}}} = doc} =
+               Filter.encode_presets(presets)
+
+      assert {:ok, ^presets} =
+               doc |> Jason.encode!() |> Jason.decode!() |> Filter.parse_presets(@ctx)
+
+      assert {:ok, nil} = Filter.encode_presets(%{})
+    end
+
+    test "an unencodable value fails the whole set" do
+      assert {:error, :unencodable} = Filter.encode_presets(%{"status" => {:literal, self()}})
+      assert {:error, :unencodable} = Filter.encode_presets(%{"status" => :nope})
+    end
   end
 end
